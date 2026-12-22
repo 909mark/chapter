@@ -1,0 +1,15 @@
+# Compose override to route chapter-server to the local Qwen3-TTS HTTP adapter
+# Usage:
+#   docker compose -f docker-compose.yml -f services/qwen3-tts/docker-compose.qwen3.yml up -d --no-build
+services:
+  kokoro:
+    profiles: ['kokoro-legacy']
+
+  server:
+    depends_on: !override
+      redis:
+        condition: service_healthy
+    environment:
+      KOKORO_SERVICE_URL: http://host.docker.internal:5001
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'

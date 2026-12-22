@@ -48,3 +48,12 @@ uploads/
 
 # Docker
 docker-compose.override.yml
+
+# Qwen3-TTS local runtime, venv, test outputs, and model weights
+services/qwen3-tts/.venv/
+services/qwen3-tts/.cache/
+services/qwen3-tts/__pycache__/
+services/qwen3-tts/app/
+services/qwen3-tts/runtime/
+services/qwen3-tts/model-*/
+services/qwen3-tts/*.wav
