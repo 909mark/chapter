@@ -30,6 +30,7 @@ interface PackageDocument {
           id: string;
           href: string;
           'media-type': string;
+          properties?: string;
         };
       }>;
     }>;
@@ -110,12 +111,14 @@ export class EPUBParser {
     try {
       const manifest = opf.package.manifest[0].item;
 
-      // Try to find cover image
+      // Try to find cover image (must be an actual image, not cover.html)
       const coverItem = manifest.find(
         (item) =>
-          item.$.id === 'cover' ||
-          item.$.id === 'cover-image' ||
-          (item.$['media-type'].startsWith('image/') && item.$.href.includes('cover'))
+          item.$['media-type'].startsWith('image/') &&
+          (item.$.properties?.split(/\s+/).includes('cover-image') ||
+            item.$.id === 'cover' ||
+            item.$.id === 'cover-image' ||
+            item.$.href.toLowerCase().includes('cover'))
       );
 
       if (coverItem) {

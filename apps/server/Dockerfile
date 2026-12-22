@@ -59,7 +59,7 @@ RUN mkdir -p /app/data/books /app/data/audio && chown -R chapter:nodejs /app/dat
 
 # Startup script to run migrations and start server
 COPY --chown=chapter:nodejs apps/server/docker-entrypoint.sh /app/
-RUN chmod +x /app/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh
 
 USER chapter
 

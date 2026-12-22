@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/hooks/use-auth';
 import { useBook, useBookStructure, useChapter } from '@/lib/hooks/use-books';
@@ -30,6 +30,14 @@ export default function ReaderPage() {
   const [currentScrollProgress, setCurrentScrollProgress] = useState(0);
   const [currentAudioTime, setCurrentAudioTime] = useState(0);
   const [currentAudioChunk, setCurrentAudioChunk] = useState<string | null>(null);
+  const [highlightTime, setHighlightTime] = useState(0);
+  const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  const [autoPlayAudio, setAutoPlayAudio] = useState(false);
+  const lastHighlightUpdateRef = useRef<{ chunkId: string | null; time: number }>({
+    chunkId: null,
+    time: 0,
+  });
+  const attemptedGenerationKeyRef = useRef<string | null>(null);
 
   const { progress, updateProgress, saveNow } = useProgress(bookId);
   const { data: chapter, isLoading: chapterLoading } = useChapter(bookId, currentChapter);
@@ -64,6 +72,13 @@ export default function ReaderPage() {
     (position: number, chunkId?: string) => {
       setCurrentAudioTime(position);
       if (chunkId) setCurrentAudioChunk(chunkId);
+
+      const resolvedChunkId = chunkId ?? lastHighlightUpdateRef.current.chunkId;
+      const chunkChanged = resolvedChunkId !== lastHighlightUpdateRef.current.chunkId;
+      if (chunkChanged || Math.abs(position - lastHighlightUpdateRef.current.time) >= 0.08) {
+        lastHighlightUpdateRef.current = { chunkId: resolvedChunkId, time: position };
+        setHighlightTime(position);
+      }
 
       updateProgress({
         chapterIndex: currentChapter,
@@ -134,6 +149,15 @@ export default function ReaderPage() {
     };
   }, [book?.title]);
 
+  // Clear stale chunk selection when changing chapters
+  useEffect(() => {
+    setCurrentAudioChunk(null);
+    setCurrentAudioTime(0);
+    setHighlightTime(0);
+    setIsAudioPlaying(false);
+    lastHighlightUpdateRef.current = { chunkId: null, time: 0 };
+  }, [chapterId]);
+
   // Initialize currentAudioChunk when chunks become available
   useEffect(() => {
     if (mode === 'listening' && audioChunks && audioChunks.length > 0 && !currentAudioChunk) {
@@ -145,34 +169,73 @@ export default function ReaderPage() {
   useEffect(() => {
     if (!isOnline && mode === 'listening') {
       setMode('reading');
+      setIsAudioPlaying(false);
     }
   }, [isOnline, mode]);
 
-  // Generate audio when switching to listening mode
-  useEffect(() => {
-    const generateAudioIfNeeded = async () => {
-      // Check if we need to generate: no chunks, or chunks use different voice
-      const needsGeneration =
-        !audioChunks ||
-        audioChunks.length === 0 ||
-        (audioChunks[0]?.voiceId && audioChunks[0].voiceId !== tts.voiceId);
+  const hasReadableText =
+    Boolean(chapter?.textContent?.trim()) ||
+    (Array.isArray(chapter?.paragraphs) && chapter.paragraphs.length > 0);
 
-      if (mode === 'listening' && chapterId && needsGeneration) {
-        try {
-          await generate({
-            bookId,
-            chapterId,
-            voiceId: tts.voiceId,
-            settings: {
-              speed: tts.speed,
-              temperature: tts.temperature,
-            },
-          });
-          refetchChunks();
-        } catch (error) {
-          console.error('Failed to generate audio:', error);
+  // Generate audio when switching to listening mode (with guard against empty chapters)
+  useEffect(() => {
+    if (mode !== 'listening' || !chapterId || chapterLoading) return;
+
+    if (chapter && !hasReadableText) {
+      setMode('reading');
+      setIsAudioPlaying(false);
+      updateProgress({
+        chapterIndex: currentChapter,
+        chapterId,
+        mode: 'reading',
+      });
+      return;
+    }
+
+    const generateAudioIfNeeded = async () => {
+      const needsGeneration =
+        audioChunks !== undefined &&
+        (audioChunks.length === 0 ||
+          (audioChunks[0]?.voiceId && audioChunks[0].voiceId !== tts.voiceId));
+
+      if (!needsGeneration) return;
+
+      const attemptKey = `${chapterId}:${tts.voiceId}`;
+      if (attemptedGenerationKeyRef.current === attemptKey) {
+        return;
+      }
+      attemptedGenerationKeyRef.current = attemptKey;
+
+      try {
+        const result = await generate({
+          bookId,
+          chapterId,
+          voiceId: tts.voiceId,
+          settings: {
+            speed: tts.speed,
+            temperature: tts.temperature,
+          },
+        });
+        if (!result?.chunks || result.chunks.length === 0) {
           setMode('reading');
+          setIsAudioPlaying(false);
+          updateProgress({
+            chapterIndex: currentChapter,
+            chapterId,
+            mode: 'reading',
+          });
+          return;
         }
+        await refetchChunks();
+      } catch (error) {
+        console.error('Failed to generate audio:', error);
+        setMode('reading');
+        setIsAudioPlaying(false);
+        updateProgress({
+          chapterIndex: currentChapter,
+          chapterId,
+          mode: 'reading',
+        });
       }
     };
 
@@ -180,6 +243,9 @@ export default function ReaderPage() {
   }, [
     mode,
     chapterId,
+    chapter,
+    chapterLoading,
+    hasReadableText,
     audioChunks,
     generate,
     bookId,
@@ -187,6 +253,8 @@ export default function ReaderPage() {
     tts.voiceId,
     tts.speed,
     tts.temperature,
+    currentChapter,
+    updateProgress,
   ]);
 
   // Poll for new chunks while in listening mode (background generation)
@@ -214,6 +282,113 @@ export default function ReaderPage() {
 
     return () => clearInterval(pollInterval);
   }, [mode, chapterId, refetchChunks, audioChunks?.length]);
+
+  const handleAutoPlayHandled = useCallback(() => {
+    setAutoPlayAudio(false);
+  }, []);
+
+  const handleModeChange = useCallback(
+    (newMode: ReaderMode) => {
+      const oldMode = mode;
+      if (newMode === 'listening') {
+        attemptedGenerationKeyRef.current = null;
+      } else {
+        setIsAudioPlaying(false);
+        setAutoPlayAudio(false);
+      }
+      setMode(newMode);
+
+      const chapterText = chapter?.paragraphs?.map((p: any) => p.text).join('\n\n') || '';
+
+      if (newMode === 'listening' && oldMode === 'reading') {
+        if (audioChunks && audioChunks.length > 0 && chapterText) {
+          const audioPos = readingToAudioPosition(
+            currentScrollProgress,
+            chapterText,
+            audioChunks.map((chunk: any) => ({
+              id: chunk.id,
+              startPosition: chunk.startPosition,
+              endPosition: chunk.endPosition,
+              audioDuration: chunk.audioDuration,
+            }))
+          );
+
+          if (audioPos) {
+            updateProgress({
+              chapterIndex: currentChapter,
+              chapterId: chapterId,
+              mode: 'audio',
+              audioTimestamp: audioPos.timestamp,
+              audioChunkId: audioPos.chunkId,
+            });
+            return;
+          }
+        }
+      } else if (newMode === 'reading' && oldMode === 'listening') {
+        if (audioChunks && audioChunks.length > 0 && progress?.audioChunkId) {
+          const scrollPos = audioToReadingPosition(
+            progress.audioChunkId,
+            progress.audioTimestamp || 0,
+            chapterText,
+            audioChunks.map((chunk: any) => ({
+              id: chunk.id,
+              startPosition: chunk.startPosition,
+              endPosition: chunk.endPosition,
+              audioDuration: chunk.audioDuration,
+            }))
+          );
+
+          updateProgress({
+            chapterIndex: currentChapter,
+            chapterId: chapterId,
+            mode: 'reading',
+            scrollPosition: scrollPos,
+          });
+          return;
+        }
+      }
+
+      updateProgress({
+        chapterIndex: currentChapter,
+        chapterId: chapterId,
+        mode: newMode === 'reading' ? 'reading' : 'audio',
+      });
+    },
+    [mode, chapter, audioChunks, currentScrollProgress, currentChapter, chapterId, progress, updateProgress]
+  );
+
+  // Allow pressing Space in reading mode to switch to listening mode and start playing
+  useEffect(() => {
+    if (mode !== 'reading') return;
+
+    const isTypingTarget = (target: EventTarget | null) =>
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLElement && target.isContentEditable);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target) || e.repeat) return;
+      if ((e.code === 'Space' || e.key === ' ') && isOnline && hasReadableText) {
+        e.preventDefault();
+        setAutoPlayAudio(true);
+        handleModeChange('listening');
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!isTypingTarget(e.target) && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
+  }, [mode, isOnline, hasReadableText, handleModeChange]);
 
   if (authLoading || bookLoading) {
     return (
@@ -255,68 +430,11 @@ export default function ReaderPage() {
     }
   };
 
-  const handleModeChange = (newMode: ReaderMode) => {
-    const oldMode = mode;
-    setMode(newMode);
-
-    const chapterText = chapter?.paragraphs?.map((p: any) => p.text).join('\n\n') || '';
-
-    if (newMode === 'listening' && oldMode === 'reading') {
-      if (audioChunks && audioChunks.length > 0 && chapterText) {
-        const audioPos = readingToAudioPosition(
-          currentScrollProgress,
-          chapterText,
-          audioChunks.map((chunk: any) => ({
-            id: chunk.id,
-            startPosition: chunk.startPosition,
-            endPosition: chunk.endPosition,
-            audioDuration: chunk.audioDuration,
-          }))
-        );
-
-        if (audioPos) {
-          updateProgress({
-            chapterIndex: currentChapter,
-            chapterId: chapterId,
-            mode: 'audio',
-            audioTimestamp: audioPos.timestamp,
-            audioChunkId: audioPos.chunkId,
-          });
-          return;
-        }
-      }
-    } else if (newMode === 'reading' && oldMode === 'listening') {
-      if (audioChunks && audioChunks.length > 0 && progress?.audioChunkId) {
-        const scrollPos = audioToReadingPosition(
-          progress.audioChunkId,
-          progress.audioTimestamp || 0,
-          chapterText,
-          audioChunks.map((chunk: any) => ({
-            id: chunk.id,
-            startPosition: chunk.startPosition,
-            endPosition: chunk.endPosition,
-            audioDuration: chunk.audioDuration,
-          }))
-        );
-
-        updateProgress({
-          chapterIndex: currentChapter,
-          chapterId: chapterId,
-          mode: 'reading',
-          scrollPosition: scrollPos,
-        });
-        return;
-      }
-    }
-
-    updateProgress({
-      chapterIndex: currentChapter,
-      chapterId: chapterId,
-      mode: newMode === 'reading' ? 'reading' : 'audio',
-    });
-  };
-
   const currentChapterData = structure?.chapters[currentChapter];
+  const activeChunk =
+    audioChunks && currentAudioChunk
+      ? audioChunks.find((chunk: any) => chunk.id === currentAudioChunk) || null
+      : null;
 
   const estimatedProgress = structure
     ? ((currentChapter + currentScrollProgress / 100) / structure.chapters.length) * 100
@@ -344,6 +462,10 @@ export default function ReaderPage() {
           isLoading={chapterLoading}
           onScrollProgress={handleScrollProgress}
           initialScrollPosition={isProgressRestored ? progress?.scrollPosition : undefined}
+          activeChunk={activeChunk}
+          activeAudioTime={highlightTime}
+          isAudioPlaying={isAudioPlaying}
+          highlightActive={mode === 'listening' && Boolean(activeChunk)}
         />
       </div>
 
@@ -369,8 +491,29 @@ export default function ReaderPage() {
         </div>
       )}
 
-      {/* Controls - switch between reading and audio player */}
-      {mode === 'reading' ? (
+      {/* Controls - always keep controls visible so empty chapters never trap the user */}
+      {mode === 'listening' && audioChunks && audioChunks.length > 0 && !isGenerating ? (
+        <AudioPlayer
+          bookId={bookId}
+          chapterId={chapterId || ''}
+          chapterTitle={currentChapterData?.title || `Chapter ${currentChapter + 1}`}
+          chunks={audioChunks}
+          onPositionChange={handlePositionChange}
+          onPlayingChange={setIsAudioPlaying}
+          onChunkNeeded={handleChunkNeeded}
+          autoPlay={autoPlayAudio}
+          onAutoPlayHandled={handleAutoPlayHandled}
+          initialChunkId={currentAudioChunk || undefined}
+          initialTime={currentAudioTime || undefined}
+          book={book}
+          currentChapter={currentChapter}
+          totalChapters={structure?.chapters.length || 0}
+          onBack={() => router.push('/library')}
+          onToggleNav={() => setShowNav(!showNav)}
+          mode={mode}
+          onModeChange={handleModeChange}
+        />
+      ) : (
         <UnifiedControls
           book={book}
           currentChapter={currentChapter}
@@ -384,28 +527,14 @@ export default function ReaderPage() {
           hasNext={structure ? currentChapter < structure.chapters.length - 1 : false}
           mode={mode}
           onModeChange={handleModeChange}
-          disableListening={!isOnline}
-          disableListeningReason="Listen mode requires an internet connection"
+          disableListening={!isOnline || !hasReadableText}
+          disableListeningReason={
+            !isOnline
+              ? 'Listen mode requires an internet connection'
+              : 'This section has no readable text'
+          }
         />
-      ) : audioChunks && audioChunks.length > 0 && !isGenerating ? (
-        <AudioPlayer
-          bookId={bookId}
-          chapterId={chapterId || ''}
-          chapterTitle={currentChapterData?.title || `Chapter ${currentChapter + 1}`}
-          chunks={audioChunks}
-          onPositionChange={handlePositionChange}
-          onChunkNeeded={handleChunkNeeded}
-          initialChunkId={currentAudioChunk || undefined}
-          initialTime={currentAudioTime || undefined}
-          book={book}
-          currentChapter={currentChapter}
-          totalChapters={structure?.chapters.length || 0}
-          onBack={() => router.push('/library')}
-          onToggleNav={() => setShowNav(!showNav)}
-          mode={mode}
-          onModeChange={handleModeChange}
-        />
-      ) : null}
+      )}
     </div>
   );
 }

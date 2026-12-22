@@ -214,4 +214,31 @@ describe('EPUBParser', () => {
       expect(title).toBe('Chapter One');
     });
   });
+
+  describe('extractCover', () => {
+    it('should skip XHTML cover pages and extract the image asset', async () => {
+      const parser = new EPUBParser();
+      const fakeImage = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+      (parser as any).readFileAsBuffer = async (filePath: string) => {
+        if (filePath === 'assets/cover.png') return fakeImage;
+        throw new Error(`Unexpected cover path: ${filePath}`);
+      };
+
+      const opf = {
+        package: {
+          manifest: [
+            {
+              item: [
+                { $: { id: 'cover', href: 'cover.html', 'media-type': 'application/xhtml+xml' } },
+                { $: { id: 'img-cover', href: 'assets/cover.png', 'media-type': 'image/png' } },
+              ],
+            },
+          ],
+        },
+      };
+
+      const cover = await (parser as any).extractCover(opf);
+      expect(cover).toEqual(fakeImage);
+    });
+  });
 });

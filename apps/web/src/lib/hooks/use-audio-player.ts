@@ -10,6 +10,7 @@ export interface AudioChunk {
   audioDuration: number;
   audioSize: number;
   voiceId: string;
+  textContent?: string;
 }
 
 export interface AudioPlayerState {

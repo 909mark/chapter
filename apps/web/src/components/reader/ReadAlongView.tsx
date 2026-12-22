@@ -1,13 +1,18 @@
 'use client';
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { fixEncodingIssues } from '@/lib/text-cleanup';
+import { findActiveSentenceRanges, type HighlightableChunk } from '@/lib/sentence-timing';
 
 interface ReadAlongViewProps {
   chapter: any;
   isLoading: boolean;
   onScrollProgress?: (percentage: number) => void;
   initialScrollPosition?: number;
+  activeChunk?: HighlightableChunk | null;
+  activeAudioTime?: number;
+  isAudioPlaying?: boolean;
+  highlightActive?: boolean;
 }
 
 export function ReadAlongView({
@@ -15,11 +20,33 @@ export function ReadAlongView({
   isLoading,
   onScrollProgress,
   initialScrollPosition,
+  activeChunk,
+  activeAudioTime = 0,
+  isAudioPlaying = false,
+  highlightActive = false,
 }: ReadAlongViewProps) {
   const contentRef = useRef<HTMLDivElement>(null);
   const [isVisible, setIsVisible] = useState(false);
   const hasRestoredScroll = useRef(false);
   const restoreTimeouts = useRef<NodeJS.Timeout[]>([]);
+  const lastScrolledSentenceRef = useRef<string | null>(null);
+
+  const activeRanges = useMemo(() => {
+    if (!highlightActive || !chapter?.paragraphs || !activeChunk) {
+      return [];
+    }
+    return findActiveSentenceRanges(chapter.paragraphs, activeChunk, activeAudioTime);
+  }, [highlightActive, chapter?.paragraphs, activeChunk, activeAudioTime]);
+
+  const activeRangeByParagraph = useMemo(() => {
+    const map = new Map<number, { start: number; end: number; sentenceKey: string }>();
+    for (const range of activeRanges) {
+      map.set(range.paragraphIndex, range);
+    }
+    return map;
+  }, [activeRanges]);
+
+  const activeSentenceKey = activeRanges[0]?.sentenceKey ?? null;
 
   const handleScroll = useCallback(() => {
     if (!onScrollProgress) return;
@@ -64,7 +91,23 @@ export function ReadAlongView({
 
   useEffect(() => {
     hasRestoredScroll.current = false;
+    lastScrolledSentenceRef.current = null;
   }, [chapter]);
+
+  useEffect(() => {
+    if (!isAudioPlaying || !activeSentenceKey || !contentRef.current) {
+      return;
+    }
+    if (lastScrolledSentenceRef.current === activeSentenceKey) {
+      return;
+    }
+    lastScrolledSentenceRef.current = activeSentenceKey;
+
+    const el = contentRef.current.querySelector('[data-active-sentence="true"]');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeSentenceKey, isAudioPlaying]);
 
   useEffect(() => {
     if (chapter && !isLoading) {
@@ -109,11 +152,13 @@ export function ReadAlongView({
     );
   }
 
+  const hasParagraphs = Array.isArray(chapter.paragraphs) && chapter.paragraphs.length > 0;
+
   return (
     <main className="min-h-screen pb-48 bg-[hsl(var(--reader-bg))]">
       <article
         ref={contentRef}
-        className={`reader-content max-w-[42rem] mx-auto px-6 sm:px-8 md:px-12 pt-24 pb-16 transition-opacity duration-500 ${
+        className={`reader-content max-w-[42rem] lg:max-w-[56rem] xl:max-w-5xl mx-auto px-6 sm:px-8 md:px-10 pt-24 pb-16 transition-opacity duration-500 ${
           isVisible ? 'opacity-100' : 'opacity-0'
         }`}
       >
@@ -133,26 +178,48 @@ export function ReadAlongView({
           </header>
         )}
 
-        <div className="space-y-6">
-          {chapter.paragraphs?.map((paragraph: any, pIndex: number) => {
-            const cleanedText = fixEncodingIssues(paragraph.text);
+        {hasParagraphs ? (
+          <div className="space-y-6">
+            {chapter.paragraphs.map((paragraph: any, pIndex: number) => {
+              const cleanedText = fixEncodingIssues(paragraph.text);
+              const range = activeRangeByParagraph.get(pIndex);
 
-            return (
-              <p
-                key={pIndex}
-                className={`hyphenate text-[hsl(var(--reader-text))] animate-fade-in-stagger whitespace-pre-line ${
-                  pIndex === 0 && chapter.title ? 'drop-cap mt-8' : ''
-                }`}
-                style={{
-                  animationDelay: `${Math.min(pIndex * 50, 400)}ms`,
-                }}
-                lang="en"
-              >
-                {cleanedText}
-              </p>
-            );
-          })}
-        </div>
+              return (
+                <p
+                  key={pIndex}
+                  className={`hyphenate text-[hsl(var(--reader-text))] animate-fade-in-stagger ${
+                    pIndex === 0 && chapter.title ? 'drop-cap mt-8' : ''
+                  }`}
+                  style={{
+                    animationDelay: `${Math.min(pIndex * 50, 400)}ms`,
+                  }}
+                  lang="en"
+                >
+                  {range ? (
+                    <>
+                      {cleanedText.slice(0, range.start)}
+                      <mark
+                        data-active-sentence="true"
+                        className="rounded-sm bg-[hsl(var(--reader-accent))]/20 text-[hsl(var(--reader-text))] transition-colors duration-300 box-decoration-clone"
+                      >
+                        {cleanedText.slice(range.start, range.end)}
+                      </mark>
+                      {cleanedText.slice(range.end)}
+                    </>
+                  ) : (
+                    cleanedText
+                  )}
+                </p>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="py-20 text-center">
+            <p className="text-[hsl(var(--reader-text))]/50 text-base">
+              No readable text in this section. Use the controls below to jump to the next chapter.
+            </p>
+          </div>
+        )}
 
         <div
           className="flex items-center justify-center mt-16 mb-8 animate-fade-in"

@@ -19,7 +19,7 @@ services:
     volumes:
       - kokoro_cache:/root/.cache/kokoro
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:5000/health']
+      test: ['CMD', 'wget', '-q', '--spider', 'http://localhost:5000/health']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -46,7 +46,10 @@ services:
     restart: unless-stopped
 
   server:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-jordanful}/chapter-server:latest
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    image: chapter-server:local
     depends_on:
       redis:
         condition: service_healthy
@@ -69,7 +72,12 @@ services:
     restart: unless-stopped
 
   web:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-jordanful}/chapter-web:latest
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: /api
+    image: chapter-web:local
     depends_on:
       - server
     environment:
@@ -85,24 +93,10 @@ services:
       - '80:80'
       - '443:443'
     volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    configs:
-      - source: caddyfile
-        target: /etc/caddy/Caddyfile
     restart: unless-stopped
-
-configs:
-  caddyfile:
-    content: |
-      :80 {
-        handle /api/* {
-          reverse_proxy server:3001
-        }
-        handle {
-          reverse_proxy web:3000
-        }
-      }
 
 volumes:
   chapter_data:

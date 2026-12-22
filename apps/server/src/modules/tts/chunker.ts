@@ -32,7 +32,32 @@ export class TextChunker {
     const chunks: TextChunk[] = [];
     let currentChunk: string[] = [];
     let currentLength = 0;
-    let chunkStartPosition = globalStartPosition;
+    let searchCursor = 0;
+
+    const flushChunk = (pieces: string[]) => {
+      if (pieces.length === 0) return;
+
+      const firstStart = text.indexOf(pieces[0], searchCursor);
+      const localStart = firstStart >= 0 ? firstStart : searchCursor;
+
+      let localCursor = localStart;
+      for (const piece of pieces) {
+        const idx = text.indexOf(piece, localCursor);
+        localCursor = idx >= 0 ? idx + piece.length : localCursor + piece.length;
+      }
+
+      searchCursor = localCursor;
+
+      const joined = pieces.join('\n\n');
+      chunks.push({
+        index: chunks.length,
+        text: joined,
+        startPosition: globalStartPosition + localStart,
+        endPosition: globalStartPosition + localCursor,
+        hash: this.createHash(joined),
+        wordCount: this.countWords(joined),
+      });
+    };
 
     for (let i = 0; i < paragraphs.length; i++) {
       const paragraph = paragraphs[i];
@@ -40,10 +65,9 @@ export class TextChunker {
 
       if (paragraphLength > this.maxSize) {
         if (currentChunk.length > 0) {
-          chunks.push(this.createChunk(chunks.length, currentChunk, chunkStartPosition));
+          flushChunk(currentChunk);
           currentChunk = [];
           currentLength = 0;
-          chunkStartPosition += this.calculateLength(currentChunk);
         }
 
         const sentences = this.splitSentences(paragraph);
@@ -52,8 +76,7 @@ export class TextChunker {
 
         for (const sentence of sentences) {
           if (sentenceLength + sentence.length > this.maxSize && sentenceChunk.length > 0) {
-            chunks.push(this.createChunk(chunks.length, sentenceChunk, chunkStartPosition));
-            chunkStartPosition += this.calculateLength(sentenceChunk);
+            flushChunk(sentenceChunk);
             sentenceChunk = [];
             sentenceLength = 0;
           }
@@ -63,16 +86,14 @@ export class TextChunker {
         }
 
         if (sentenceChunk.length > 0) {
-          chunks.push(this.createChunk(chunks.length, sentenceChunk, chunkStartPosition));
-          chunkStartPosition += this.calculateLength(sentenceChunk);
+          flushChunk(sentenceChunk);
         }
 
         continue;
       }
 
       if (currentLength + paragraphLength > this.targetSize && currentChunk.length > 0) {
-        chunks.push(this.createChunk(chunks.length, currentChunk, chunkStartPosition));
-        chunkStartPosition += this.calculateLength(currentChunk);
+        flushChunk(currentChunk);
         currentChunk = [];
         currentLength = 0;
       }
@@ -82,25 +103,10 @@ export class TextChunker {
     }
 
     if (currentChunk.length > 0) {
-      chunks.push(this.createChunk(chunks.length, currentChunk, chunkStartPosition));
+      flushChunk(currentChunk);
     }
 
     return chunks;
-  }
-
-  private createChunk(index: number, paragraphs: string[], startPosition: number): TextChunk {
-    const text = paragraphs.join('\n\n');
-    const hash = this.createHash(text);
-    const wordCount = this.countWords(text);
-
-    return {
-      index,
-      text,
-      startPosition,
-      endPosition: startPosition + text.length,
-      hash,
-      wordCount,
-    };
   }
 
   private splitParagraphs(text: string): string[] {
@@ -113,10 +119,6 @@ export class TextChunker {
   private splitSentences(text: string): string[] {
     const sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
     return sentences.map((s) => s.trim()).filter((s) => s.length > 0);
-  }
-
-  private calculateLength(paragraphs: string[]): number {
-    return paragraphs.reduce((sum, p) => sum + p.length + 2, 0);
   }
 
   private countWords(text: string): number {

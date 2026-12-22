@@ -81,6 +81,21 @@ describe('TextChunker', () => {
       expect(chunks).toHaveLength(0);
     });
 
+    it('should advance startPosition when a short paragraph precedes a long paragraph', () => {
+      const chunker = new TextChunker({ targetSize: 100, maxSize: 150 });
+      const shortPara = 'Short intro paragraph.';
+      const longPara = 'Sentence one here. '.repeat(15).trim();
+      const text = `${shortPara}\n\n${longPara}`;
+
+      const chunks = chunker.chunk(text, 500);
+
+      expect(chunks.length).toBeGreaterThan(2);
+      expect(chunks[0].startPosition).toBe(500);
+      expect(chunks[0].endPosition).toBe(500 + shortPara.length);
+      expect(chunks[1].startPosition).toBeGreaterThanOrEqual(chunks[0].endPosition);
+      expect(chunks[1].startPosition).toBe(500 + shortPara.length + 2);
+    });
+
     it('should handle single paragraph', () => {
       const chunker = new TextChunker();
       const text = 'Just one paragraph here.';

@@ -305,6 +305,7 @@ export const ttsRoutes: FastifyPluginAsync = async (app) => {
             audioSize: true,
             voiceId: true,
             settings: true,
+            textContent: true,
           },
         });
 

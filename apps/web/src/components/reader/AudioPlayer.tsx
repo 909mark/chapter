@@ -21,7 +21,10 @@ interface AudioPlayerProps {
   chapterTitle: string;
   chunks: AudioChunk[];
   onPositionChange?: (position: number, chunkId?: string) => void;
+  onPlayingChange?: (isPlaying: boolean) => void;
   onChunkNeeded?: (chunkIndex: number) => Promise<void>;
+  autoPlay?: boolean;
+  onAutoPlayHandled?: () => void;
   initialChunkId?: string;
   initialTime?: number;
   className?: string;
@@ -41,7 +44,10 @@ export function AudioPlayer({
   chapterTitle,
   chunks,
   onPositionChange,
+  onPlayingChange,
   onChunkNeeded,
+  autoPlay = false,
+  onAutoPlayHandled,
   initialChunkId,
   initialTime,
   className = '',
@@ -66,18 +72,45 @@ export function AudioPlayer({
   const [isVisible, setIsVisible] = useState(true);
   const [lastScrollY, setLastScrollY] = useState(0);
 
+  useEffect(() => {
+    onPlayingChange?.(state.isPlaying);
+  }, [state.isPlaying, onPlayingChange]);
+
+  useEffect(() => {
+    return () => {
+      onPlayingChange?.(false);
+    };
+  }, [onPlayingChange]);
+
+  useEffect(() => {
+    if (autoPlay && chunks.length > 0 && !state.isPlaying && !state.isLoading) {
+      onAutoPlayHandled?.();
+      controls.togglePlay();
+    }
+  }, [autoPlay, chunks.length, state.isPlaying, state.isLoading, controls, onAutoPlayHandled]);
+
   // Keyboard shortcuts
   useEffect(() => {
-    const handleKeyPress = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+    const isTypingTarget = (target: EventTarget | null) =>
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLElement && target.isContentEditable);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) {
+        return;
+      }
+
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        if (!e.repeat) {
+          controls.togglePlay();
+        }
         return;
       }
 
       switch (e.code) {
-        case 'Space':
-          e.preventDefault();
-          controls.togglePlay();
-          break;
         case 'ArrowLeft':
           e.preventDefault();
           controls.seekChapter(Math.max(0, state.chapterCurrentTime - 10));
@@ -97,8 +130,19 @@ export function AudioPlayer({
       }
     };
 
-    window.addEventListener('keydown', handleKeyPress);
-    return () => window.removeEventListener('keydown', handleKeyPress);
+    // Prevent Space keyup from activating a focused button (causes double-toggle in Firefox)
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!isTypingTarget(e.target) && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
   }, [controls, state.chapterCurrentTime, state.chapterDuration, state.volume]);
 
   // Auto-hide on scroll down, show on scroll up
