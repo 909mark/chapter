@@ -11,6 +11,8 @@ import { libraryRoutes } from './modules/library/library.routes';
 import { progressRoutes } from './modules/progress/progress.routes';
 import { usersRoutes } from './modules/users/users.routes';
 import { ttsRoutes } from './modules/tts/tts.routes';
+import { notificationsRoutes } from './modules/notifications/notifications.routes';
+import { eventsRoutes } from './modules/events/events.routes';
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -60,6 +62,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(progressRoutes, { prefix: '/api/progress' });
   await app.register(usersRoutes, { prefix: '/api/users' });
   await app.register(ttsRoutes, { prefix: '/api/tts' });
+  await app.register(notificationsRoutes, { prefix: '/api/notifications' });
+  await app.register(eventsRoutes, { prefix: '/api/events' });
 
   return app;
 }

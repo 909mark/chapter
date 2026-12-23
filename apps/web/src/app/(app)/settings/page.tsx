@@ -1,16 +1,17 @@
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Select } from '@base-ui/react/select';
 import { Slider } from '@base-ui/react/slider';
+import type { TTSConfigField, TTSVoice } from '@chapter/types';
 import { useAuth } from '@/lib/hooks/use-auth';
-import { useTTS } from '@/lib/hooks/use-tts';
+import { useTTS, buildDefaultProviderSettings } from '@/lib/hooks/use-tts';
 import { useSettingsStore, type Theme, type FontSize } from '@/lib/stores/settings-store';
 import { apiClient } from '@/lib/api-client';
 import { LibraryFolders } from '@/components/library/library-folders';
+import { AppNav } from '@/components/layout/AppNav';
 import {
-  ArrowLeft,
   Volume2,
   ChevronDown,
   Check,
@@ -19,15 +20,33 @@ import {
   BookOpen,
   Trash2,
   Database,
+  Loader2,
 } from 'lucide-react';
+
+function formatVoiceLabel(voice: TTSVoice): string {
+  const details: string[] = [];
+  if (voice.language) details.push(voice.language);
+  if (voice.gender) details.push(voice.gender);
+  return details.length > 0 ? `${voice.name} (${details.join(', ')})` : voice.name;
+}
 
 export default function SettingsPage() {
   const router = useRouter();
-  const { isAuthenticated, isLoading: authLoading, user, logout } = useAuth();
-  const { voices, voicesLoading, isHealthy } = useTTS();
-  const { theme, fontSize, tts, setTheme, setFontSize, setTTSSettings } = useSettingsStore();
+  const { isAuthenticated, isLoading: authLoading, user } = useAuth();
+  const { providers, activeProvider, voices, voicesLoading, isHealthy } = useTTS();
+  const {
+    theme,
+    fontSize,
+    tts,
+    setTheme,
+    setFontSize,
+    setTTSSettings,
+    setTTSProviderSetting,
+  } = useSettingsStore();
 
-  const [testingVoice, setTestingVoice] = useState(false);
+  const [voicePreviewState, setVoicePreviewState] = useState<'idle' | 'generating' | 'playing'>(
+    'idle'
+  );
   const [testError, setTestError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [cacheStats, setCacheStats] = useState<{
@@ -49,13 +68,24 @@ export default function SettingsPage() {
     }
   }, [isAuthenticated, authLoading, router]);
 
-  // Load cache stats
+  // Persist TTS config to backend when changed
+  const syncTTSConfig = useCallback(
+    (next: { providerId: string; voiceId: string; settings: Record<string, unknown> }) => {
+      if (!isAuthenticated || !next.providerId) return;
+      apiClient.updateTTSConfig(next).catch(() => {
+        // Non-blocking sync; local settings store remains authoritative offline
+      });
+    },
+    [isAuthenticated]
+  );
+
+  // Load cache stats & metadata stats
   useEffect(() => {
     const loadCacheStats = async () => {
       try {
         const stats = await apiClient.getAudioCacheStats();
         setCacheStats({ totalSizeMB: stats.totalSizeMB, totalEntries: stats.totalEntries });
-      } catch (error) {
+      } catch {
         // Silently fail - cache stats are optional
       }
     };
@@ -63,7 +93,7 @@ export default function SettingsPage() {
       try {
         const stats = await apiClient.getMetadataStats();
         setMetadataStats(stats);
-      } catch (error) {
+      } catch {
         // Silently fail - stats are optional
       }
     };
@@ -98,17 +128,54 @@ export default function SettingsPage() {
     }
   };
 
+  const handleProviderChange = (providerId: string) => {
+    const nextProvider = providers.find((p) => p.id === providerId);
+    if (!nextProvider) return;
+    const nextVoiceId = nextProvider.defaultVoiceId || nextProvider.voices[0]?.id || '';
+    const nextSettings = buildDefaultProviderSettings(nextProvider, {});
+    const updated = {
+      providerId: nextProvider.id,
+      voiceId: nextVoiceId,
+      settings: nextSettings,
+    };
+    setTTSSettings(updated);
+    syncTTSConfig(updated);
+  };
+
+  const handleVoiceChange = (voiceId: string) => {
+    setTTSSettings({ voiceId });
+    syncTTSConfig({
+      providerId: activeProvider?.id || tts.providerId,
+      voiceId,
+      settings: tts.settings,
+    });
+  };
+
+  const handleConfigFieldChange = (key: string, value: unknown) => {
+    setTTSProviderSetting(key, value);
+    syncTTSConfig({
+      providerId: activeProvider?.id || tts.providerId,
+      voiceId: tts.voiceId,
+      settings: { ...tts.settings, [key]: value },
+    });
+  };
+
   const testVoice = async () => {
-    if (!isHealthy) {
-      setTestError('TTS service is offline. Start Kokoro to test voices.');
+    if (!activeProvider || !isHealthy) {
+      setTestError('TTS provider is currently offline.');
       return;
     }
 
-    setTestingVoice(true);
+    setVoicePreviewState('generating');
     setTestError(null);
 
     try {
-      const audioBlob = await apiClient.previewVoice(tts.voiceId, tts.speed, tts.temperature);
+      const audioBlob = await apiClient.previewVoice({
+        providerId: activeProvider.id,
+        voiceId: tts.voiceId || activeProvider.defaultVoiceId,
+        settings: tts.settings,
+        text: 'Hello, this is a preview of my voice.',
+      });
       const audioUrl = URL.createObjectURL(audioBlob);
 
       // Clean up previous audio
@@ -117,31 +184,26 @@ export default function SettingsPage() {
         URL.revokeObjectURL(audioRef.current.src);
       }
 
-      // Play the audio
       const audio = new Audio(audioUrl);
       audioRef.current = audio;
 
       audio.onended = () => {
-        setTestingVoice(false);
+        setVoicePreviewState('idle');
         URL.revokeObjectURL(audioUrl);
       };
 
       audio.onerror = () => {
-        setTestingVoice(false);
-        setTestError('Failed to play audio');
+        setVoicePreviewState('idle');
+        setTestError('Failed to play audio preview');
         URL.revokeObjectURL(audioUrl);
       };
 
+      setVoicePreviewState('playing');
       await audio.play();
     } catch (error) {
-      setTestingVoice(false);
+      setVoicePreviewState('idle');
       const message = error instanceof Error ? error.message : 'Failed to test voice';
-      // Provide more helpful error messages
-      if (message.includes('Failed to generate')) {
-        setTestError('TTS service error. Make sure Kokoro is running.');
-      } else {
-        setTestError(message);
-      }
+      setTestError(message);
     }
   };
 
@@ -157,8 +219,8 @@ export default function SettingsPage() {
 
   if (authLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
-        <p className="text-muted-foreground">Loading...</p>
+      <div className="min-h-screen flex items-center justify-center bg-[#1a1410]">
+        <p className="text-white/60">Loading...</p>
       </div>
     );
   }
@@ -173,6 +235,149 @@ export default function SettingsPage() {
     { label: 'Large', value: 'large' },
   ];
 
+  const configSchema: TTSConfigField[] = activeProvider?.capabilities?.configSchema ?? [];
+
+  const renderConfigField = (field: TTSConfigField) => {
+    const rawValue = tts.settings?.[field.key] ?? field.default;
+
+    if (field.type === 'number') {
+      const min = field.min ?? 0;
+      const max = field.max ?? 1;
+      const step = field.step ?? 0.1;
+      const numericValue = typeof rawValue === 'number' ? rawValue : Number(rawValue ?? min);
+
+      return (
+        <div key={field.key}>
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <label className="text-sm font-medium text-white/90">{field.label}</label>
+              {field.description && (
+                <p className="text-xs text-white/45 mt-0.5">{field.description}</p>
+              )}
+            </div>
+            <span className="text-sm font-medium text-white tabular-nums">
+              {Number.isFinite(numericValue) ? numericValue.toFixed(step < 1 ? 1 : 0) : ''}
+            </span>
+          </div>
+          <Slider.Root
+            value={Number.isFinite(numericValue) ? numericValue : min}
+            onValueChange={(value) => {
+              const num = Array.isArray(value) ? value[0] : value;
+              if (typeof num === 'number' && !isNaN(num)) {
+                handleConfigFieldChange(field.key, num);
+              }
+            }}
+            min={min}
+            max={max}
+            step={step}
+            className="flex flex-col gap-2"
+          >
+            <Slider.Control className="relative flex items-center h-5">
+              <Slider.Track className="h-2 w-full bg-white/20 rounded-full">
+                <Slider.Indicator className="h-full bg-white/70 rounded-full" />
+                <Slider.Thumb className="w-5 h-5 bg-white rounded-full shadow-md focus:outline-none focus:ring-2 focus:ring-white/50 cursor-grab active:cursor-grabbing" />
+              </Slider.Track>
+            </Slider.Control>
+          </Slider.Root>
+          <div className="flex justify-between text-xs text-white/50 mt-2">
+            <span>{min}</span>
+            <span>{max}</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (field.type === 'select') {
+      const options = field.options ?? [];
+      const stringValue = String(rawValue ?? options[0]?.value ?? '');
+
+      return (
+        <div key={field.key}>
+          <label className="text-sm font-medium mb-1 block text-white/90">{field.label}</label>
+          {field.description && (
+            <p className="text-xs text-white/45 mb-2">{field.description}</p>
+          )}
+          <Select.Root
+            value={stringValue}
+            onValueChange={(value) => value && handleConfigFieldChange(field.key, value)}
+          >
+            <Select.Trigger className="flex items-center justify-between w-full h-11 px-4 rounded-xl border border-white/20 bg-white/5 text-white/90 hover:bg-white/10 transition-colors">
+              <Select.Value placeholder={`Select ${field.label.toLowerCase()}`} />
+              <Select.Icon>
+                <ChevronDown className="w-4 h-4 text-white/50" />
+              </Select.Icon>
+            </Select.Trigger>
+            <Select.Portal>
+              <Select.Positioner sideOffset={4} className="z-50">
+                <Select.Popup className="max-h-64 overflow-auto rounded-xl border border-white/10 bg-black/95 backdrop-blur-xl p-1 shadow-2xl">
+                  {options.map((opt) => (
+                    <Select.Item
+                      key={opt.value}
+                      value={opt.value}
+                      className="flex items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer outline-none text-white/90 data-[highlighted]:bg-white/10 transition-colors"
+                    >
+                      <Select.ItemText>{opt.label}</Select.ItemText>
+                      <Select.ItemIndicator>
+                        <Check className="w-4 h-4 text-white" />
+                      </Select.ItemIndicator>
+                    </Select.Item>
+                  ))}
+                </Select.Popup>
+              </Select.Positioner>
+            </Select.Portal>
+          </Select.Root>
+        </div>
+      );
+    }
+
+    if (field.type === 'boolean') {
+      const boolValue = Boolean(rawValue);
+
+      return (
+        <div key={field.key} className="flex items-center justify-between gap-4">
+          <div>
+            <label className="text-sm font-medium text-white/90">{field.label}</label>
+            {field.description && (
+              <p className="text-xs text-white/45 mt-0.5">{field.description}</p>
+            )}
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={boolValue}
+            onClick={() => handleConfigFieldChange(field.key, !boolValue)}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
+              boolValue ? 'bg-amber-500' : 'bg-white/20'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
+                boolValue ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+      );
+    }
+
+    // Default: string input
+    const stringValue = String(rawValue ?? '');
+    return (
+      <div key={field.key}>
+        <label className="text-sm font-medium mb-1 block text-white/90">{field.label}</label>
+        {field.description && (
+          <p className="text-xs text-white/45 mb-2">{field.description}</p>
+        )}
+        <input
+          type="text"
+          value={stringValue}
+          onChange={(e) => handleConfigFieldChange(field.key, e.target.value)}
+          className="w-full h-11 px-4 rounded-xl border border-white/20 bg-white/5 text-white/90 placeholder:text-white/40 text-sm focus:outline-none focus:border-white/40 transition-colors"
+        />
+      </div>
+    );
+  };
+
   return (
     <div
       className="min-h-screen"
@@ -182,28 +387,7 @@ export default function SettingsPage() {
         backgroundRepeat: 'repeat',
       }}
     >
-      {/* Header */}
-      <header className="sticky top-0 z-10 bg-gradient-to-b from-black/60 via-black/40 to-transparent backdrop-blur-xl border-b border-white/5">
-        <div className="max-w-[1400px] mx-auto px-[1.5rem] md:px-[3rem] py-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <button
-                onClick={() => router.back()}
-                className="w-10 h-10 flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-white/60 hover:text-white/90 transition-all duration-300 hover:scale-105 active:scale-95"
-              >
-                <ArrowLeft className="w-[18px] h-[18px]" />
-              </button>
-              <h1 className="text-lg font-semibold text-white/90">Settings</h1>
-            </div>
-            <button
-              onClick={logout}
-              className="h-10 px-5 rounded-full bg-white/5 hover:bg-white/10 text-white/90 text-sm font-medium transition-all duration-300 hover:scale-105 active:scale-95"
-            >
-              Sign out
-            </button>
-          </div>
-        </div>
-      </header>
+      <AppNav />
 
       {/* Content */}
       <main className="max-w-2xl mx-auto px-4 py-6">
@@ -236,28 +420,71 @@ export default function SettingsPage() {
           <section className="mb-8">
             <h2 className="text-lg font-semibold mb-4 text-white/90">Text-to-Speech</h2>
 
-            {/* TTS Health */}
+            {/* Active Provider Health Badge */}
             <div className="mb-4">
               <div className="flex items-center gap-2 text-sm">
                 <div
                   className={`w-2 h-2 rounded-full ${isHealthy ? 'bg-green-500' : 'bg-red-500'}`}
                 />
-                <span className="text-white/50">
-                  Kokoro TTS: {isHealthy ? 'Online' : 'Offline'}
+                <span className="text-white/60">
+                  {activeProvider ? `${activeProvider.displayName}` : 'TTS Provider'}:{' '}
+                  {isHealthy ? 'Online' : 'Offline'}
                 </span>
               </div>
             </div>
 
-            {/* Voice Selection */}
             <div className="space-y-6">
+              {/* Provider Selection (shown when > 1 provider) */}
+              {providers.length > 1 && (
+                <div>
+                  <label className="text-sm font-medium mb-2 block text-white/90">
+                    TTS Provider
+                  </label>
+                  <Select.Root
+                    value={activeProvider?.id || ''}
+                    onValueChange={(value) => value && handleProviderChange(value)}
+                  >
+                    <Select.Trigger className="flex items-center justify-between w-full h-11 px-4 rounded-xl border border-white/20 bg-white/5 text-white/90 hover:bg-white/10 transition-colors">
+                      <Select.Value placeholder="Select a provider" />
+                      <Select.Icon>
+                        <ChevronDown className="w-4 h-4 text-white/50" />
+                      </Select.Icon>
+                    </Select.Trigger>
+                    <Select.Portal>
+                      <Select.Positioner sideOffset={4} className="z-50">
+                        <Select.Popup className="max-h-64 overflow-auto rounded-xl border border-white/10 bg-black/95 backdrop-blur-xl p-1 shadow-2xl">
+                          {providers.map((provider) => (
+                            <Select.Item
+                              key={provider.id}
+                              value={provider.id}
+                              className="flex items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer outline-none text-white/90 data-[highlighted]:bg-white/10 transition-colors"
+                            >
+                              <Select.ItemText>
+                                {provider.displayName} ({provider.healthy ? 'Online' : 'Offline'})
+                              </Select.ItemText>
+                              <Select.ItemIndicator>
+                                <Check className="w-4 h-4 text-white" />
+                              </Select.ItemIndicator>
+                            </Select.Item>
+                          ))}
+                        </Select.Popup>
+                      </Select.Positioner>
+                    </Select.Portal>
+                  </Select.Root>
+                </div>
+              )}
+
+              {/* Voice Selection */}
               <div>
                 <label className="text-sm font-medium mb-2 block text-white/90">Voice</label>
                 {voicesLoading ? (
                   <p className="text-sm text-white/50">Loading voices...</p>
+                ) : voices.length === 0 ? (
+                  <p className="text-sm text-white/50">No voices available for this provider.</p>
                 ) : (
                   <Select.Root
                     value={tts.voiceId}
-                    onValueChange={(value) => value && setTTSSettings({ voiceId: value })}
+                    onValueChange={(value) => value && handleVoiceChange(value)}
                   >
                     <Select.Trigger className="flex items-center justify-between w-full h-11 px-4 rounded-xl border border-white/20 bg-white/5 text-white/90 hover:bg-white/10 transition-colors">
                       <Select.Value placeholder="Select a voice" />
@@ -268,16 +495,13 @@ export default function SettingsPage() {
                     <Select.Portal>
                       <Select.Positioner sideOffset={4} className="z-50">
                         <Select.Popup className="max-h-64 overflow-auto rounded-xl border border-white/10 bg-black/95 backdrop-blur-xl p-1 shadow-2xl">
-                          {voices.map((voice: any) => (
+                          {voices.map((voice) => (
                             <Select.Item
                               key={voice.id}
                               value={voice.id}
                               className="flex items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer outline-none text-white/90 data-[highlighted]:bg-white/10 transition-colors"
                             >
-                              <Select.ItemText>
-                                {voice.name} ({voice.accent === 'american' ? 'US' : 'UK'},{' '}
-                                {voice.gender})
-                              </Select.ItemText>
+                              <Select.ItemText>{formatVoiceLabel(voice)}</Select.ItemText>
                               <Select.ItemIndicator>
                                 <Check className="w-4 h-4 text-white" />
                               </Select.ItemIndicator>
@@ -290,73 +514,34 @@ export default function SettingsPage() {
                 )}
               </div>
 
-              {/* Speed */}
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <label className="text-sm font-medium text-white/90">Speed</label>
-                  <span className="text-sm font-medium text-white">{tts.speed.toFixed(1)}x</span>
-                </div>
-                <Slider.Root
-                  value={tts.speed}
-                  onValueChange={(value) => setTTSSettings({ speed: value })}
-                  min={0.5}
-                  max={2.0}
-                  step={0.1}
-                  className="flex flex-col gap-2"
-                >
-                  <Slider.Control className="relative flex items-center h-5">
-                    <Slider.Track className="h-2 w-full bg-white/20 rounded-full">
-                      <Slider.Indicator className="h-full bg-white/70 rounded-full" />
-                      <Slider.Thumb className="w-5 h-5 bg-white rounded-full shadow-md focus:outline-none focus:ring-2 focus:ring-white/50 cursor-grab active:cursor-grabbing" />
-                    </Slider.Track>
-                  </Slider.Control>
-                </Slider.Root>
-                <div className="flex justify-between text-xs text-white/50 mt-2">
-                  <span>0.5x</span>
-                  <span>1.0x</span>
-                  <span>2.0x</span>
-                </div>
-              </div>
-
-              {/* Temperature */}
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <label className="text-sm font-medium text-white/90">Voice Variation</label>
-                  <span className="text-sm font-medium text-white">
-                    {tts.temperature.toFixed(1)}
-                  </span>
-                </div>
-                <Slider.Root
-                  value={tts.temperature}
-                  onValueChange={(value) => setTTSSettings({ temperature: value })}
-                  min={0.0}
-                  max={1.0}
-                  step={0.1}
-                  className="flex flex-col gap-2"
-                >
-                  <Slider.Control className="relative flex items-center h-5">
-                    <Slider.Track className="h-2 w-full bg-white/20 rounded-full">
-                      <Slider.Indicator className="h-full bg-white/70 rounded-full" />
-                      <Slider.Thumb className="w-5 h-5 bg-white rounded-full shadow-md focus:outline-none focus:ring-2 focus:ring-white/50 cursor-grab active:cursor-grabbing" />
-                    </Slider.Track>
-                  </Slider.Control>
-                </Slider.Root>
-                <div className="flex justify-between text-xs text-white/50 mt-2">
-                  <span>Consistent</span>
-                  <span>Natural</span>
-                  <span>Variable</span>
-                </div>
-              </div>
+              {/* Dynamic Provider Capability Config Controls */}
+              {configSchema.length > 0 && (
+                <div className="space-y-6">{configSchema.map(renderConfigField)}</div>
+              )}
 
               {/* Test Voice */}
               <div className="space-y-2">
                 <button
                   onClick={testVoice}
-                  disabled={testingVoice || !isHealthy}
+                  disabled={voicePreviewState !== 'idle' || !isHealthy || voices.length === 0}
                   className="w-full h-11 px-6 rounded-xl border border-white/20 bg-white/5 text-white/90 hover:bg-white/10 transition-colors font-medium flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <Volume2 className="w-4 h-4 mr-2" />
-                  {testingVoice ? 'Playing...' : 'Test Voice'}
+                  {voicePreviewState === 'generating' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      Generating sample...
+                    </>
+                  ) : voicePreviewState === 'playing' ? (
+                    <>
+                      <Volume2 className="w-4 h-4 mr-2 animate-pulse" />
+                      Playing sample...
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-4 h-4 mr-2" />
+                      Test Voice
+                    </>
+                  )}
                 </button>
                 {testError && <p className="text-sm text-red-400 text-center">{testError}</p>}
               </div>
@@ -503,17 +688,6 @@ export default function SettingsPage() {
                 audiobook app
               </p>
               <p>Version: 0.1.0</p>
-              <p>
-                TTS powered by{' '}
-                <a
-                  href="https://github.com/hexgrad/kokoro"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-white/70 hover:text-white hover:underline"
-                >
-                  Kokoro
-                </a>
-              </p>
             </div>
           </section>
         </div>

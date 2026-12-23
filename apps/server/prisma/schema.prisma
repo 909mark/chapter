@@ -18,17 +18,20 @@ model User {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  // TTS Configuration (Kokoro - no API key needed!)
-  ttsVoiceId     String? // Kokoro voice ID
-  ttsSettings    Json? // Speed, temperature, etc.
+  // TTS Configuration
+  ttsProviderId  String?
+  ttsVoiceId     String?
+  ttsSettings    Json?
 
   // Reading preferences
   readingSettings Json? // Font, theme, line height, etc.
 
   // Relations
-  userBooks        UserBook[]
-  readingProgress  ReadingProgress[]
-  watchedFolders   WatchedFolder[]
+  userBooks           UserBook[]
+  readingProgress     ReadingProgress[]
+  watchedFolders      WatchedFolder[]
+  audioGenerationJobs AudioGenerationJob[]
+  notifications       Notification[]
 
   @@index([email])
 }
@@ -60,10 +63,11 @@ model Book {
   updatedAt   DateTime @updatedAt
 
   // Relations
-  chapters        Chapter[]
-  userBooks       UserBook[]
-  readingProgress ReadingProgress[]
-  ttsCache        TTSCache[]
+  chapters            Chapter[]
+  userBooks           UserBook[]
+  readingProgress     ReadingProgress[]
+  ttsCache            TTSCache[]
+  audioGenerationJobs AudioGenerationJob[]
 
   @@index([fileHash])
   @@index([title])
@@ -93,8 +97,9 @@ model Chapter {
   updatedAt DateTime @updatedAt
 
   // Relations
-  paragraphs Paragraph[]
-  ttsCache   TTSCache[]
+  paragraphs          Paragraph[]
+  ttsCache            TTSCache[]
+  audioGenerationJobs AudioGenerationJob[]
 
   @@unique([bookId, index])
   @@index([bookId, index])
@@ -188,13 +193,14 @@ model TTSCache {
   endPosition   Int // Global character offset (end)
   textContent   String // Original text for this chunk
 
-  // Kokoro TTS info
-  voiceId       String // Kokoro voice ID
-  settings      Json? // Speed, temperature, etc.
+  // TTS provider info
+  providerId    String @default("mock")
+  voiceId       String
+  settings      Json?
 
   // Audio file
-  audioPath     String // Path to audio file
-  audioFormat   String @default("wav") // Kokoro outputs WAV
+  audioPath     String // Path or storage key to audio file
+  audioFormat   String @default("wav")
   audioSize     Int // File size in bytes
   audioDuration Float // Duration in seconds
 
@@ -210,7 +216,54 @@ model TTSCache {
 
   @@index([contentHash])
   @@index([bookId])
+  @@index([bookId, chapterId])
+  @@index([providerId])
   @@index([lastAccessed]) // For LRU eviction
+}
+
+model AudioGenerationJob {
+  id              String    @id @default(cuid())
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookId          String
+  book            Book      @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  chapterId       String
+  chapter         Chapter   @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+
+  providerId      String
+  voiceId         String
+  settings        Json?
+
+  status          String    @default("scheduled") // scheduled | processing | done | error | skipped
+  totalChunks     Int       @default(0)
+  completedChunks Int       @default(0)
+  errorMessage    String?
+
+  startedAt       DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([userId, status])
+  @@index([bookId, chapterId])
+  @@index([userId, createdAt])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  type      String    // tts_job_done | tts_job_error | etc.
+  title     String
+  body      String
+  metadata  Json?
+  readAt    DateTime?
+
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
 }
 
 model UserBook {

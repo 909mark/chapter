@@ -264,12 +264,6 @@
     }
   }
 
-  /* Touch-friendly tap targets */
-  button, a {
-    min-height: 44px;
-    min-width: 44px;
-  }
-
   /* Prevent text size adjustment on mobile */
   html {
     -webkit-text-size-adjust: 100%;

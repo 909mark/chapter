@@ -1,14 +1,14 @@
-import path from 'path';
 import { prisma } from '../../core/database';
 import { config } from '../../core/config';
-import { saveFile, readFile, deleteFile, getFileSize } from '../../core/storage';
-import { kokoroService } from './kokoro.service';
+import { audioStorage, type AudioStorage } from '../../core/audio-storage';
+import { ttsProviderRegistry, type TTSProviderRegistry } from './providers/registry';
 import { createCacheHash, TextChunk } from './chunker';
-import type { KokoroVoice, TTSSettings } from '@chapter/types';
+import type { TTSSettings, WordTimestamp } from '@chapter/types';
 
 export interface GenerateAudioOptions {
   text: string;
-  voiceId: KokoroVoice;
+  providerId?: string;
+  voiceId: string;
   settings?: TTSSettings;
   bookId: string;
   chapterId?: string;
@@ -18,23 +18,36 @@ export interface GenerateAudioOptions {
 
 export interface CachedAudio {
   id: string;
+  providerId: string;
   audioPath: string;
+  audioFormat: string;
   audioDuration: number;
   audioSize: number;
-  wordTimestamps?: any[];
+  wordTimestamps?: WordTimestamp[];
 }
 
 export class AudioCacheService {
-  private cacheDir: string;
-  private maxCacheSize: number;
+  private readonly maxCacheSize: number;
+  private readonly storage: AudioStorage;
+  private readonly registry: TTSProviderRegistry;
 
-  constructor() {
-    this.cacheDir = config.storage.audioPath;
+  constructor(
+    storage: AudioStorage = audioStorage,
+    registry: TTSProviderRegistry = ttsProviderRegistry
+  ) {
+    this.storage = storage;
+    this.registry = registry;
     this.maxCacheSize = config.storage.audioCacheMaxSize;
   }
 
   async getOrGenerateAudio(options: GenerateAudioOptions): Promise<CachedAudio> {
-    const contentHash = createCacheHash(options.text, options.voiceId, options.settings);
+    const resolved = this.registry.resolveProviderAndVoice(options.providerId, options.voiceId);
+    const contentHash = createCacheHash(
+      options.text,
+      resolved.providerId,
+      resolved.voiceId,
+      options.settings
+    );
 
     const cached = await this.getCachedAudio(contentHash);
     if (cached) {
@@ -42,7 +55,10 @@ export class AudioCacheService {
       return cached;
     }
 
-    return await this.generateAndCache(options, contentHash);
+    return await this.generateAndCache(
+      { ...options, providerId: resolved.providerId, voiceId: resolved.voiceId },
+      contentHash
+    );
   }
 
   private async getCachedAudio(contentHash: string): Promise<CachedAudio | null> {
@@ -56,44 +72,59 @@ export class AudioCacheService {
 
     return {
       id: cached.id,
+      providerId: cached.providerId,
       audioPath: cached.audioPath,
+      audioFormat: cached.audioFormat,
       audioDuration: cached.audioDuration,
       audioSize: cached.audioSize,
-      wordTimestamps: cached.wordTimestamps as any,
+      wordTimestamps: (cached.wordTimestamps as unknown as WordTimestamp[] | null) ?? undefined,
     };
   }
 
   private async generateAndCache(
-    options: GenerateAudioOptions,
+    options: GenerateAudioOptions & { providerId: string },
     contentHash: string
   ): Promise<CachedAudio> {
-    const ttsResult = await kokoroService.generateSpeech({
+    const provider = this.registry.getProvider(options.providerId);
+    const ttsResult = await provider.synthesize({
       text: options.text,
       voiceId: options.voiceId,
       settings: options.settings,
     });
 
     const audioFileName = `${contentHash}.${ttsResult.format}`;
-    const audioPath = path.join(this.cacheDir, audioFileName);
-    await saveFile(audioPath, ttsResult.audioData);
-
+    const audioPath = await this.storage.save(audioFileName, ttsResult.audioData);
     const audioSize = ttsResult.audioData.length;
 
-    const cached = await prisma.tTSCache.create({
-      data: {
+    const cached = await prisma.tTSCache.upsert({
+      where: { contentHash },
+      update: {
+        providerId: options.providerId,
+        voiceId: options.voiceId,
+        settings: (options.settings ?? {}) as any,
+        audioPath,
+        audioFormat: ttsResult.format,
+        audioSize,
+        audioDuration: ttsResult.duration,
+        wordTimestamps: (ttsResult.wordTimestamps ?? undefined) as any,
+        accessCount: { increment: 1 },
+        lastAccessed: new Date(),
+      },
+      create: {
         contentHash,
         bookId: options.bookId,
         chapterId: options.chapterId,
         startPosition: options.startPosition,
         endPosition: options.endPosition,
         textContent: options.text,
+        providerId: options.providerId,
         voiceId: options.voiceId,
-        settings: options.settings as any,
+        settings: (options.settings ?? {}) as any,
         audioPath,
         audioFormat: ttsResult.format,
         audioSize,
         audioDuration: ttsResult.duration,
-        wordTimestamps: ttsResult.wordTimestamps as any,
+        wordTimestamps: (ttsResult.wordTimestamps ?? undefined) as any,
         accessCount: 1,
         lastAccessed: new Date(),
       },
@@ -103,7 +134,9 @@ export class AudioCacheService {
 
     return {
       id: cached.id,
+      providerId: cached.providerId,
       audioPath: cached.audioPath,
+      audioFormat: cached.audioFormat,
       audioDuration: cached.audioDuration,
       audioSize: cached.audioSize,
       wordTimestamps: ttsResult.wordTimestamps,
@@ -143,7 +176,7 @@ export class AudioCacheService {
       orderBy: {
         lastAccessed: 'asc',
       },
-      take: 100, // Process in batches
+      take: 100,
     });
 
     let freedSize = 0;
@@ -154,7 +187,7 @@ export class AudioCacheService {
       }
 
       try {
-        await deleteFile(entry.audioPath);
+        await this.storage.delete(entry.audioPath);
         await prisma.tTSCache.delete({
           where: { id: entry.id },
         });
@@ -179,15 +212,16 @@ export class AudioCacheService {
 
     await this.updateAccessTime(cacheId);
 
-    return await readFile(cached.audioPath);
+    return await this.storage.read(cached.audioPath);
   }
 
   async generateChapterAudio(
     bookId: string,
     chapterId: string,
     chunks: TextChunk[],
-    voiceId: KokoroVoice,
-    settings?: TTSSettings
+    voiceId: string,
+    settings?: TTSSettings,
+    providerId?: string
   ): Promise<CachedAudio[]> {
     const results: CachedAudio[] = [];
 
@@ -195,13 +229,13 @@ export class AudioCacheService {
       return results;
     }
 
-    // Generate first few chunks upfront to provide a buffer for playback
     const INITIAL_CHUNKS = Math.min(3, chunks.length);
 
     for (let i = 0; i < INITIAL_CHUNKS; i++) {
       try {
         const audio = await this.getOrGenerateAudio({
           text: chunks[i].text,
+          providerId,
           voiceId,
           settings,
           bookId,
@@ -215,13 +249,13 @@ export class AudioCacheService {
       }
     }
 
-    // Generate remaining chunks in background
     if (chunks.length > INITIAL_CHUNKS) {
       setImmediate(async () => {
         for (let i = INITIAL_CHUNKS; i < chunks.length; i++) {
           try {
             await this.getOrGenerateAudio({
               text: chunks[i].text,
+              providerId,
               voiceId,
               settings,
               bookId,
@@ -243,11 +277,13 @@ export class AudioCacheService {
     bookId: string,
     chapterId: string,
     chunk: TextChunk,
-    voiceId: KokoroVoice,
-    settings?: TTSSettings
+    voiceId: string,
+    settings?: TTSSettings,
+    providerId?: string
   ): Promise<CachedAudio> {
     return this.getOrGenerateAudio({
       text: chunk.text,
+      providerId,
       voiceId,
       settings,
       bookId,
@@ -285,7 +321,7 @@ export class AudioCacheService {
 
     for (const entry of entries) {
       try {
-        await deleteFile(entry.audioPath);
+        await this.storage.delete(entry.audioPath);
       } catch (error) {
         console.error('Failed to delete audio file:', error);
       }

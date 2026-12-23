@@ -2,13 +2,14 @@
 
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { X } from 'lucide-react';
+import { X, Headphones } from 'lucide-react';
 
 interface ChapterNavProps {
   chapters: any[];
   currentChapter: number;
   onSelectChapter: (index: number) => void;
   onClose: () => void;
+  onGenerateAudio?: () => void;
 }
 
 export function ChapterNav({
@@ -16,6 +17,7 @@ export function ChapterNav({
   currentChapter,
   onSelectChapter,
   onClose,
+  onGenerateAudio,
 }: ChapterNavProps) {
   const [isVisible, setIsVisible] = useState(false);
 
@@ -53,14 +55,30 @@ export function ChapterNav({
           <h2 className="text-lg font-serif font-semibold text-[hsl(var(--reader-text))]">
             Table of Contents
           </h2>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={handleClose}
-            className="hover:bg-accent/50 transition-colors duration-200"
-          >
-            <X className="w-4 h-4" />
-          </Button>
+          <div className="flex items-center gap-2">
+            {onGenerateAudio && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  handleClose();
+                  onGenerateAudio();
+                }}
+                className="gap-1.5 text-xs"
+              >
+                <Headphones className="w-3.5 h-3.5" />
+                Generate Audio
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={handleClose}
+              className="hover:bg-accent/50 transition-colors duration-200"
+            >
+              <X className="w-4 h-4" />
+            </Button>
+          </div>
         </div>
 
         {/* Chapter list */}

@@ -1,3 +1,5 @@
+import type { TTSSettings } from './tts.types';
+
 export interface UserRegistration {
   email: string;
   password: string;
@@ -16,14 +18,10 @@ export interface UserProfile {
   createdAt: Date;
 }
 
-import { KokoroVoice } from './tts.types';
-
 export interface UserSettings {
-  ttsVoiceId?: KokoroVoice;
-  ttsSettings?: {
-    speed?: number;
-    temperature?: number;
-  };
+  ttsProviderId?: string;
+  ttsVoiceId?: string;
+  ttsSettings?: TTSSettings;
   readingSettings?: {
     fontSize?: number;
     fontFamily?: string;

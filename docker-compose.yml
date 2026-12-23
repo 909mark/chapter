@@ -1,38 +1,20 @@
 # Chapter - Self-hosted ebook reader with AI audiobooks
 #
 # Quick start:
-#   curl -O https://raw.githubusercontent.com/jordanful/chapter/main/docker-compose.yml
-#   docker compose up -d
+#   docker compose up -d --build
 #
 # Then open http://localhost in your browser.
 #
 # Configuration (optional):
 #   Create a .env file to customize:
 #     JWT_SECRET=your-secure-secret
-#
-# GPU acceleration (optional):
-#   Uncomment the deploy section under 'kokoro' service
+#     TTS_DEFAULT_PROVIDER=http          # http | mock | openai
+#     TTS_PROVIDER_URL=http://qwen3-tts:5001
+#     TTS_PROVIDER_NAME=Qwen3 TTS        # display name for http provider
+#     TTS_DEFAULT_VOICE=                 # optional default voice ID
+#     OPENAI_API_KEY=sk-...              # enables OpenAI TTS provider
 
 services:
-  kokoro:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-jordanful}/chapter-kokoro:latest
-    volumes:
-      - kokoro_cache:/root/.cache/kokoro
-    healthcheck:
-      test: ['CMD', 'wget', '-q', '--spider', 'http://localhost:5000/health']
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    restart: unless-stopped
-    # Uncomment for GPU acceleration:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: 1
-    #           capabilities: [gpu]
-
   redis:
     image: redis:7-alpine
     command: redis-server --appendonly yes
@@ -45,6 +27,41 @@ services:
       retries: 5
     restart: unless-stopped
 
+  qwen3-tts:
+    build:
+      context: ./services/qwen3-tts
+      dockerfile: Dockerfile
+    image: chapter-qwen3-tts:local
+    environment:
+      HOST: 0.0.0.0
+      PORT: 5001
+      MODEL_DIR: /app/model-base
+      VOICES_DIR: /app/voices
+      DEFAULT_VOICE: ${TTS_DEFAULT_VOICE:-grant_style_05_calm_clear}
+      DEFAULT_LANGUAGE: ${QWEN3_DEFAULT_LANGUAGE:-english}
+      ONNX_PROVIDER: ${QWEN3_ONNX_PROVIDER:-AUTO}
+      LLM_USE_GPU: ${QWEN3_LLM_USE_GPU:-auto}
+      LLAMA_THREADS: ${QWEN3_LLAMA_THREADS:-}
+    # Pass through NVIDIA GPU when available (remove `deploy` block on CPU-only hosts)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ./services/qwen3-tts/model-base:/app/model-base:ro
+      - ./services/qwen3-tts/voices:/app/voices:ro
+      - ./services/qwen3-tts/pronunciation.json:/app/pronunciation.json:ro
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:5001/health']
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+    restart: unless-stopped
+
   server:
     build:
       context: .
@@ -53,8 +70,6 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-      kokoro:
-        condition: service_healthy
     environment:
       NODE_ENV: production
       DATABASE_URL: file:/app/data/chapter.db
@@ -62,13 +77,44 @@ services:
       JWT_SECRET: ${JWT_SECRET:-change-me-in-production-use-openssl-rand-base64-48}
       BOOK_STORAGE_PATH: /app/data/books
       AUDIO_CACHE_PATH: /app/data/audio
+      AUDIO_STORAGE_DIR: /app/data/audio
       AUDIO_CACHE_MAX_SIZE: ${AUDIO_CACHE_MAX_SIZE:-10737418240}
-      KOKORO_SERVICE_URL: http://kokoro:5000
-      TTS_DEFAULT_VOICE: af_bella
+      TTS_DEFAULT_PROVIDER: ${TTS_DEFAULT_PROVIDER:-http}
+      TTS_PROVIDER_URL: ${TTS_PROVIDER_URL:-http://qwen3-tts:5001}
+      TTS_PROVIDER_NAME: ${TTS_PROVIDER_NAME:-Qwen3 TTS}
+      TTS_DEFAULT_VOICE: ${TTS_DEFAULT_VOICE:-}
+      TTS_CHUNK_MAX_CHARS: ${TTS_CHUNK_MAX_CHARS:-300}
+      TTS_REQUEST_TIMEOUT_MS: ${TTS_REQUEST_TIMEOUT_MS:-600000}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - chapter_data:/app/data
       # Optional: Mount external book folders for auto-import
       # - /path/to/your/books:/library/books:ro
+    restart: unless-stopped
+
+  tts-worker:
+    build:
+      context: .
+      dockerfile: apps/tts-worker/Dockerfile
+    image: chapter-tts-worker:local
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: file:/app/data/chapter.db
+      REDIS_URL: redis://redis:6379
+      AUDIO_CACHE_PATH: /app/data/audio
+      AUDIO_STORAGE_DIR: /app/data/audio
+      TTS_DEFAULT_PROVIDER: ${TTS_DEFAULT_PROVIDER:-http}
+      TTS_PROVIDER_URL: ${TTS_PROVIDER_URL:-http://qwen3-tts:5001}
+      TTS_PROVIDER_NAME: ${TTS_PROVIDER_NAME:-Qwen3 TTS}
+      TTS_DEFAULT_VOICE: ${TTS_DEFAULT_VOICE:-}
+      TTS_CHUNK_MAX_CHARS: ${TTS_CHUNK_MAX_CHARS:-300}
+      TTS_REQUEST_TIMEOUT_MS: ${TTS_REQUEST_TIMEOUT_MS:-600000}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - chapter_data:/app/data
     restart: unless-stopped
 
   web:
@@ -101,6 +147,5 @@ services:
 volumes:
   chapter_data:
   redis_data:
-  kokoro_cache:
   caddy_data:
   caddy_config:

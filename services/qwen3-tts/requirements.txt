@@ -1,0 +1,6 @@
+numpy>=1.26,<3
+scipy>=1.11
+onnxruntime-gpu>=1.19
+tokenizers>=0.20,<1.0
+soundfile>=0.12
+gguf>=0.14

@@ -5,7 +5,7 @@ import { usePathname } from 'next/navigation';
 import { useSettingsStore, applyTheme, applyFontSize } from '@/lib/stores/settings-store';
 
 // Pages that should always use dark theme (bookshelf UI)
-const DARK_ONLY_PATHS = ['/library', '/settings'];
+const DARK_ONLY_PATHS = ['/library', '/audio-progress', '/notifications', '/settings'];
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const { theme, fontSize } = useSettingsStore();

@@ -4,40 +4,87 @@ import { persist } from 'zustand/middleware';
 export type Theme = 'light' | 'dark' | 'sepia';
 export type FontSize = 'small' | 'medium' | 'large';
 
-interface TTSSettings {
+export interface TTSSettingsState {
+  providerId: string;
   voiceId: string;
-  speed: number;
-  temperature: number;
+  settings: Record<string, unknown>;
 }
 
 interface SettingsState {
   theme: Theme;
   fontSize: FontSize;
-  tts: TTSSettings;
+  tts: TTSSettingsState;
   setTheme: (theme: Theme) => void;
   setFontSize: (fontSize: FontSize) => void;
-  setTTSSettings: (settings: Partial<TTSSettings>) => void;
+  setTTSSettings: (settings: Partial<TTSSettingsState>) => void;
+  setTTSProviderSetting: (key: string, value: unknown) => void;
 }
+
+const DEFAULT_TTS_STATE: TTSSettingsState = {
+  providerId: '',
+  voiceId: '',
+  settings: {},
+};
 
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set) => ({
       theme: 'dark',
       fontSize: 'medium',
-      tts: {
-        voiceId: 'af_bella',
-        speed: 1.0,
-        temperature: 0.7,
-      },
+      tts: DEFAULT_TTS_STATE,
       setTheme: (theme) => set({ theme }),
       setFontSize: (fontSize) => set({ fontSize }),
-      setTTSSettings: (settings) =>
+      setTTSSettings: (partial) =>
         set((state) => ({
-          tts: { ...state.tts, ...settings },
+          tts: {
+            ...state.tts,
+            ...partial,
+            settings:
+              partial.settings !== undefined
+                ? { ...partial.settings }
+                : state.tts.settings,
+          },
+        })),
+      setTTSProviderSetting: (key, value) =>
+        set((state) => ({
+          tts: {
+            ...state.tts,
+            settings: {
+              ...state.tts.settings,
+              [key]: value,
+            },
+          },
         })),
     }),
     {
       name: 'chapter-settings',
+      version: 2,
+      migrate: (persistedState: unknown, version: number) => {
+        const state = (persistedState || {}) as Partial<SettingsState>;
+        if (version < 2) {
+          // Reset legacy provider-specific TTS settings so they re-initialize from active provider
+          return {
+            theme: state.theme || 'dark',
+            fontSize: state.fontSize || 'medium',
+            tts: DEFAULT_TTS_STATE,
+          };
+        }
+        return {
+          theme: state.theme || 'dark',
+          fontSize: state.fontSize || 'medium',
+          tts:
+            state.tts && typeof state.tts === 'object' && 'settings' in state.tts
+              ? {
+                  providerId: typeof state.tts.providerId === 'string' ? state.tts.providerId : '',
+                  voiceId: typeof state.tts.voiceId === 'string' ? state.tts.voiceId : '',
+                  settings:
+                    state.tts.settings && typeof state.tts.settings === 'object'
+                      ? state.tts.settings
+                      : {},
+                }
+              : DEFAULT_TTS_STATE,
+        };
+      },
     }
   )
 );

@@ -11,6 +11,9 @@
     "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,md}\"",
     "clean": "turbo run clean && rm -rf node_modules",
     "typecheck": "turbo run typecheck",
+    "test:e2e": "pnpm --filter @chapter/web test:e2e",
+    "test:e2e:headed": "pnpm --filter @chapter/web test:e2e:headed",
+    "test:e2e:ui": "pnpm --filter @chapter/web test:e2e:ui",
     "prepare": "husky"
   },
   "lint-staged": {

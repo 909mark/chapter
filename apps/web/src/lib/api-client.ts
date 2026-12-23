@@ -4,7 +4,16 @@ import type {
   AuthResponse,
   UserProfile,
   UserSettings,
-  KokoroVoice,
+  TTSProviderInfo,
+  TTSVoice,
+  TTSProvidersResponse,
+  TTSVoicesResponse,
+  TTSHealthResponse,
+  BookAudioStatus,
+  AudioJobStatus,
+  AudioGenerationJob,
+  NotificationItem,
+  NotificationsResponse,
   AlternativeCover,
   WatchedFolder,
   CreateWatchedFolderRequest,
@@ -24,14 +33,22 @@ class APIClient {
     }
   }
 
+  getToken(): string | null {
+    if (!this.token && typeof window !== 'undefined') {
+      this.token = localStorage.getItem('chapter_token');
+    }
+    return this.token;
+  }
+
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+    const token = this.getToken();
     const headers: Record<string, string> = {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers as Record<string, string>),
     };
 
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
 
     const response = await fetch(`${API_URL}${endpoint}`, {
@@ -63,6 +80,12 @@ class APIClient {
     if (typeof window !== 'undefined') {
       localStorage.removeItem('chapter_token');
     }
+  }
+
+  getEventsUrl(): string | null {
+    const token = this.getToken();
+    if (!token) return null;
+    return `${API_URL}/events?token=${encodeURIComponent(token)}`;
   }
 
   async register(data: UserRegistration): Promise<AuthResponse> {
@@ -99,9 +122,10 @@ class APIClient {
     const formData = new FormData();
     formData.append('file', file);
 
+    const token = this.getToken();
     const headers: HeadersInit = {};
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
 
     const response = await fetch(`${API_URL}/books`, {
@@ -131,9 +155,10 @@ class APIClient {
   }
 
   async getCover(bookId: string): Promise<Blob> {
+    const token = this.getToken();
     const headers: HeadersInit = {};
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
 
     const response = await fetch(`${API_URL}/books/${bookId}/cover`, {
@@ -154,9 +179,10 @@ class APIClient {
   }
 
   async getEpubFile(bookId: string): Promise<ArrayBuffer> {
+    const token = this.getToken();
     const headers: HeadersInit = {};
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
 
     const response = await fetch(`/api/books/${bookId}/epub`, {
@@ -171,7 +197,8 @@ class APIClient {
   }
 
   getEpubUrl(bookId: string): string {
-    const params = this.token ? `?token=${encodeURIComponent(this.token)}` : '';
+    const token = this.getToken();
+    const params = token ? `?token=${encodeURIComponent(token)}` : '';
     return `/api/books/${bookId}/epub${params}`;
   }
 
@@ -223,33 +250,128 @@ class APIClient {
     });
   }
 
-  async getVoices(): Promise<any[]> {
-    return this.request<any[]>('/tts/voices');
+  // Provider-agnostic TTS endpoints
+  async getTTSProviders(): Promise<TTSProvidersResponse> {
+    return this.request<TTSProvidersResponse>('/tts/providers');
   }
 
-  async getTTSHealth(): Promise<any> {
-    return this.request<any>('/tts/health');
+  async getVoices(providerId?: string): Promise<TTSVoicesResponse> {
+    const query = providerId ? `?providerId=${encodeURIComponent(providerId)}` : '';
+    return this.request<TTSVoicesResponse>(`/tts/voices${query}`);
   }
 
-  async previewVoice(voiceId: string, speed: number, temperature: number): Promise<Blob> {
+  async getTTSHealth(): Promise<TTSHealthResponse> {
+    return this.request<TTSHealthResponse>('/tts/health');
+  }
+
+  async previewVoice(params: {
+    providerId?: string;
+    voiceId: string;
+    settings?: Record<string, unknown>;
+    text?: string;
+  }): Promise<Blob> {
+    const token = this.getToken();
     const headers: HeadersInit = {
       'Content-Type': 'application/json',
     };
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
 
     const response = await fetch(`${API_URL}/tts/preview`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ voiceId, speed, temperature }),
+      body: JSON.stringify(params),
     });
 
     if (!response.ok) {
-      throw new Error('Failed to generate voice preview');
+      const error = await response.json().catch(() => ({ error: 'Failed to generate voice preview' }));
+      throw new Error(error.error || 'Failed to generate voice preview');
     }
 
     return response.blob();
+  }
+
+  async getBookAudioStatus(bookId: string): Promise<BookAudioStatus> {
+    return this.request<BookAudioStatus>(`/tts/books/${bookId}/status`);
+  }
+
+  async getAudioChunks(bookId: string, chapterId: string): Promise<any[]> {
+    return this.request<any[]>(`/tts/chapters/${bookId}/${chapterId}`);
+  }
+
+  async generateChunk(
+    bookId: string,
+    chapterId: string,
+    chunkIndex: number,
+    params: {
+      providerId?: string;
+      voiceId: string;
+      settings?: Record<string, unknown>;
+    }
+  ): Promise<any> {
+    return this.request<any>(`/tts/chapters/${bookId}/${chapterId}/chunk/${chunkIndex}`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  }
+
+  // Async Audio Generation Jobs
+  async createAudioJobs(params: {
+    bookId: string;
+    chapterIds: string[];
+    providerId?: string;
+    voiceId?: string;
+    settings?: Record<string, unknown>;
+  }): Promise<{ jobs: AudioGenerationJob[] }> {
+    return this.request<{ jobs: AudioGenerationJob[] }>('/tts/jobs', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  }
+
+  async getAudioJobs(filters?: {
+    bookId?: string;
+    status?: AudioJobStatus;
+  }): Promise<AudioGenerationJob[]> {
+    const searchParams = new URLSearchParams();
+    if (filters?.bookId) searchParams.set('bookId', filters.bookId);
+    if (filters?.status) searchParams.set('status', filters.status);
+    const query = searchParams.toString() ? `?${searchParams.toString()}` : '';
+    const data = await this.request<{ jobs: AudioGenerationJob[] } | AudioGenerationJob[]>(
+      `/tts/jobs${query}`
+    );
+    return Array.isArray(data) ? data : data.jobs || [];
+  }
+
+  async getAudioJob(jobId: string): Promise<AudioGenerationJob> {
+    const data = await this.request<{ job: AudioGenerationJob } | AudioGenerationJob>(
+      `/tts/jobs/${jobId}`
+    );
+    return 'job' in data ? data.job : data;
+  }
+
+  async cancelAudioJob(jobId: string): Promise<void> {
+    await this.request<void>(`/tts/jobs/${jobId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // Notifications
+  async getNotifications(): Promise<NotificationsResponse> {
+    return this.request<NotificationsResponse>('/notifications');
+  }
+
+  async markNotificationRead(id: string): Promise<void> {
+    await this.request<void>(`/notifications/${id}/read`, {
+      method: 'PATCH',
+    });
+  }
+
+  async markAllNotificationsRead(): Promise<void> {
+    await this.request<void>('/notifications/read-all', {
+      method: 'POST',
+    });
   }
 
   async getAudioCacheStats(): Promise<{
@@ -272,7 +394,11 @@ class APIClient {
     return this.request<UserSettings>('/users/me/settings');
   }
 
-  async updateTTSConfig(config: any): Promise<void> {
+  async updateTTSConfig(config: {
+    providerId?: string;
+    voiceId?: string;
+    settings?: Record<string, unknown>;
+  }): Promise<void> {
     await this.request<void>('/users/me/tts-config', {
       method: 'PUT',
       body: JSON.stringify(config),

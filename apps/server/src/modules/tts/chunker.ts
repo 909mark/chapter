@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import type { TTSSettings } from '@chapter/types';
 
 export interface TextChunk {
   index: number;
@@ -10,9 +11,9 @@ export interface TextChunk {
 }
 
 export interface ChunkOptions {
-  targetSize?: number; // Target characters per chunk (default: 3000)
-  maxSize?: number; // Maximum characters per chunk (default: 4000)
-  minSize?: number; // Minimum characters per chunk (default: 1000)
+  targetSize?: number; // Target characters per chunk (default: 800)
+  maxSize?: number; // Maximum characters per chunk (default: 1200)
+  minSize?: number; // Minimum characters per chunk (default: 400)
 }
 
 export class TextChunker {
@@ -75,14 +76,19 @@ export class TextChunker {
         let sentenceLength = 0;
 
         for (const sentence of sentences) {
-          if (sentenceLength + sentence.length > this.maxSize && sentenceChunk.length > 0) {
-            flushChunk(sentenceChunk);
-            sentenceChunk = [];
-            sentenceLength = 0;
-          }
+          const segments =
+            sentence.length > this.maxSize ? this.splitLongSentence(sentence) : [sentence];
 
-          sentenceChunk.push(sentence);
-          sentenceLength += sentence.length;
+          for (const segment of segments) {
+            if (sentenceLength + segment.length > this.maxSize && sentenceChunk.length > 0) {
+              flushChunk(sentenceChunk);
+              sentenceChunk = [];
+              sentenceLength = 0;
+            }
+
+            sentenceChunk.push(segment);
+            sentenceLength += segment.length;
+          }
         }
 
         if (sentenceChunk.length > 0) {
@@ -121,6 +127,36 @@ export class TextChunker {
     return sentences.map((s) => s.trim()).filter((s) => s.length > 0);
   }
 
+  private splitLongSentence(sentence: string): string[] {
+    const clauses = sentence
+      .split(/(?<=[,;:])\s+/)
+      .map((c) => c.trim())
+      .filter((c) => c.length > 0);
+
+    const results: string[] = [];
+    for (const clause of clauses) {
+      if (clause.length <= this.maxSize) {
+        results.push(clause);
+        continue;
+      }
+      const words = clause.split(/\s+/);
+      let buf = '';
+      for (const word of words) {
+        const candidate = buf ? `${buf} ${word}` : word;
+        if (candidate.length > this.maxSize && buf) {
+          results.push(buf);
+          buf = word;
+        } else {
+          buf = candidate;
+        }
+      }
+      if (buf) {
+        results.push(buf);
+      }
+    }
+    return results.length > 0 ? results : [sentence];
+  }
+
   private countWords(text: string): number {
     return text.split(/\s+/).filter((w) => w.length > 0).length;
   }
@@ -130,15 +166,49 @@ export class TextChunker {
   }
 }
 
-export function createCacheHash(text: string, voiceId: string, settings: any = {}): string {
-  const combined = JSON.stringify({
-    text,
-    voiceId,
-    speed: settings.speed || 1.0,
-    temperature: settings.temperature || 0.7,
-  });
+export function canonicalizeJson(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJson);
+  }
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v !== undefined) {
+      sorted[key] = canonicalizeJson(v);
+    }
+  }
+  return sorted;
+}
+
+export function createCacheHash(
+  text: string,
+  providerId: string,
+  voiceId: string,
+  settings: TTSSettings = {}
+): string {
+  const combined = JSON.stringify(
+    canonicalizeJson({
+      providerId,
+      voiceId,
+      text,
+      settings: settings ?? {},
+    })
+  );
 
   return crypto.createHash('sha256').update(combined).digest('hex');
 }
 
 export const chunker = new TextChunker();
+
+export function createChunkerForMaxChars(maxChars?: number): TextChunker {
+  if (typeof maxChars === 'number' && Number.isFinite(maxChars) && maxChars > 0 && maxChars < 1200) {
+    const maxSize = Math.max(100, Math.floor(maxChars));
+    const targetSize = Math.max(80, Math.floor(maxSize * 0.75));
+    const minSize = Math.max(40, Math.floor(maxSize * 0.35));
+    return new TextChunker({ targetSize, maxSize, minSize });
+  }
+  return chunker;
+}

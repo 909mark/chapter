@@ -1,6 +1,5 @@
 # Development docker-compose - builds from source
-# For production, use the root docker-compose.yml which uses pre-built images
-version: '3.8'
+# Usage: docker compose -f docker/docker-compose.yml up -d --build
 
 services:
   redis:
@@ -18,33 +17,46 @@ services:
       retries: 5
     networks:
       - chapter_network
+    restart: unless-stopped
 
-  kokoro:
+  qwen3-tts:
     build:
-      context: ../services/kokoro
+      context: ../services/qwen3-tts
       dockerfile: Dockerfile
-    container_name: chapter-kokoro
+    container_name: chapter-qwen3-tts
     environment:
-      PORT: 5000
+      HOST: 0.0.0.0
+      PORT: 5001
+      MODEL_DIR: /app/model-base
+      VOICES_DIR: /app/voices
+      DEFAULT_VOICE: ${TTS_DEFAULT_VOICE:-grant_style_05_calm_clear}
+      DEFAULT_LANGUAGE: ${QWEN3_DEFAULT_LANGUAGE:-english}
+      ONNX_PROVIDER: ${QWEN3_ONNX_PROVIDER:-AUTO}
+      LLM_USE_GPU: ${QWEN3_LLM_USE_GPU:-auto}
+      LLAMA_THREADS: ${QWEN3_LLAMA_THREADS:-}
+    # Pass through NVIDIA GPU when available (remove `deploy` block on CPU-only hosts)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     volumes:
-      - kokoro_cache:/root/.cache/kokoro
+      - ../services/qwen3-tts/model-base:/app/model-base:ro
+      - ../services/qwen3-tts/voices:/app/voices:ro
+      - ../services/qwen3-tts/pronunciation.json:/app/pronunciation.json:ro
     ports:
-      - '5001:5000'
+      - '5001:5001'
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:5000/health']
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:5001/health']
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
     networks:
       - chapter_network
-    # Uncomment for GPU support:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: 1
-    #           capabilities: [gpu]
+    restart: unless-stopped
 
   server:
     build:
@@ -54,8 +66,6 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-      kokoro:
-        condition: service_healthy
     environment:
       NODE_ENV: production
       DATABASE_URL: file:/app/data/chapter.db
@@ -64,13 +74,46 @@ services:
       PORT: 3001
       BOOK_STORAGE_PATH: /app/data/books
       AUDIO_CACHE_PATH: /app/data/audio
+      AUDIO_STORAGE_DIR: /app/data/audio
       AUDIO_CACHE_MAX_SIZE: ${AUDIO_CACHE_MAX_SIZE:-10737418240}
-      KOKORO_SERVICE_URL: http://kokoro:5000
-      TTS_DEFAULT_VOICE: af_bella
+      TTS_DEFAULT_PROVIDER: ${TTS_DEFAULT_PROVIDER:-http}
+      TTS_PROVIDER_URL: ${TTS_PROVIDER_URL:-http://qwen3-tts:5001}
+      TTS_PROVIDER_NAME: ${TTS_PROVIDER_NAME:-Qwen3 TTS}
+      TTS_DEFAULT_VOICE: ${TTS_DEFAULT_VOICE:-}
+      TTS_CHUNK_MAX_CHARS: ${TTS_CHUNK_MAX_CHARS:-300}
+      TTS_REQUEST_TIMEOUT_MS: ${TTS_REQUEST_TIMEOUT_MS:-600000}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - chapter_data:/app/data
     ports:
       - '3001:3001'
+    networks:
+      - chapter_network
+    restart: unless-stopped
+
+  tts-worker:
+    build:
+      context: ..
+      dockerfile: apps/tts-worker/Dockerfile
+    container_name: chapter-tts-worker
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: file:/app/data/chapter.db
+      REDIS_URL: redis://redis:6379
+      AUDIO_CACHE_PATH: /app/data/audio
+      AUDIO_STORAGE_DIR: /app/data/audio
+      TTS_DEFAULT_PROVIDER: ${TTS_DEFAULT_PROVIDER:-http}
+      TTS_PROVIDER_URL: ${TTS_PROVIDER_URL:-http://qwen3-tts:5001}
+      TTS_PROVIDER_NAME: ${TTS_PROVIDER_NAME:-Qwen3 TTS}
+      TTS_DEFAULT_VOICE: ${TTS_DEFAULT_VOICE:-}
+      TTS_CHUNK_MAX_CHARS: ${TTS_CHUNK_MAX_CHARS:-300}
+      TTS_REQUEST_TIMEOUT_MS: ${TTS_REQUEST_TIMEOUT_MS:-600000}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - chapter_data:/app/data
     networks:
       - chapter_network
     restart: unless-stopped
@@ -80,13 +123,13 @@ services:
       context: ..
       dockerfile: apps/web/Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://server:3001/api
+        NEXT_PUBLIC_API_URL: /api
     container_name: chapter-web
     depends_on:
       - server
     environment:
       NODE_ENV: production
-      NEXT_PUBLIC_API_URL: http://localhost/api
+      NEXT_PUBLIC_API_URL: /api
     ports:
       - '3000:3000'
     networks:
@@ -103,7 +146,7 @@ services:
       - '80:80'
       - '443:443'
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     networks:
@@ -113,7 +156,6 @@ services:
 volumes:
   chapter_data:
   redis_data:
-  kokoro_cache:
   caddy_data:
   caddy_config:
 

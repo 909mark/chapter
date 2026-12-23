@@ -1,10 +1,12 @@
 'use client';
 
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/lib/hooks/use-auth';
 import { useBook, useBookStructure, useChapter } from '@/lib/hooks/use-books';
-import { useGenerateAudio, useAudioChunks, useGenerateChunk } from '@/lib/hooks/use-tts';
+import { useAudioChunks, useGenerateChunk, useBookAudioStatus } from '@/lib/hooks/use-tts';
+import { useEvents } from '@/lib/hooks/use-events';
 import { useProgress } from '@/lib/hooks/use-progress';
 import { useSettingsStore } from '@/lib/stores/settings-store';
 import { useOnlineStatus } from '@/lib/hooks/use-online-status';
@@ -13,15 +15,24 @@ import { AudioPlayer } from '@/components/reader/AudioPlayer';
 import { ReaderMode } from '@/components/reader/ModeToggle';
 import { ReadAlongView } from '@/components/reader/ReadAlongView';
 import { UnifiedControls } from '@/components/reader/unified-controls';
+import { GenerateAudioPromptModal } from '@/components/reader/GenerateAudioPromptModal';
+import { ChapterSelectModal } from '@/components/reader/ChapterSelectModal';
 import { readingToAudioPosition, audioToReadingPosition } from '@/lib/position-sync';
+import { Headphones, AudioLines, X } from 'lucide-react';
 
 export default function ReaderPage() {
   const params = useParams();
   const router = useRouter();
+  const searchParams = useSearchParams();
   const bookId = params.bookId as string;
+  const requestedChapterId = searchParams.get('chapterId');
+
   const { isAuthenticated, isLoading: authLoading } = useAuth();
   const { data: book, isLoading: bookLoading } = useBook(bookId);
   const { data: structure } = useBookStructure(bookId);
+
+  // Realtime SSE updates so audio status & chunks refresh live when generation finishes
+  useEvents(isAuthenticated);
 
   const [currentChapter, setCurrentChapter] = useState(0);
   const [showNav, setShowNav] = useState(false);
@@ -33,28 +44,44 @@ export default function ReaderPage() {
   const [highlightTime, setHighlightTime] = useState(0);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [autoPlayAudio, setAutoPlayAudio] = useState(false);
+
+  // Async audio generation modals & feedback banner
+  const [showNoAudioPrompt, setShowNoAudioPrompt] = useState(false);
+  const [showChapterSelect, setShowChapterSelect] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const promptedBooksRef = useRef<Set<string>>(new Set());
+
   const lastHighlightUpdateRef = useRef<{ chunkId: string | null; time: number }>({
     chunkId: null,
     time: 0,
   });
-  const attemptedGenerationKeyRef = useRef<string | null>(null);
 
   const { progress, updateProgress, saveNow } = useProgress(bookId);
   const { data: chapter, isLoading: chapterLoading } = useChapter(bookId, currentChapter);
   const { isOnline } = useOnlineStatus();
-  const { generate, isGenerating } = useGenerateAudio();
   const { generateChunk } = useGenerateChunk();
   const { tts } = useSettingsStore();
+
+  // Fetch book-level audio status (non-blocking; reading works even if TTS is offline)
+  const { data: bookAudioStatus } = useBookAudioStatus(bookId);
 
   // Get chapter ID from structure
   const chapterId = structure?.chapters[currentChapter]?.id;
   const { data: audioChunks, refetch: refetchChunks } = useAudioChunks(bookId, chapterId || '');
 
+  const currentChapterStatus = bookAudioStatus?.chapters?.find(
+    (c) => c.chapterId === chapterId
+  );
+  const currentChapterHasAudio =
+    (audioChunks && audioChunks.length > 0) || Boolean(currentChapterStatus?.hasAudio);
+  const currentChapterJobActive =
+    currentChapterStatus?.activeJobStatus === 'scheduled' ||
+    currentChapterStatus?.activeJobStatus === 'processing';
+
   // Handle scroll progress updates (only in reading mode)
   const handleScrollProgress = useCallback(
     (percentage: number) => {
       setCurrentScrollProgress(percentage);
-      // Only save scroll progress in reading mode - listening mode uses audio position
       if (mode === 'reading') {
         updateProgress({
           chapterIndex: currentChapter,
@@ -90,7 +117,7 @@ export default function ReaderPage() {
     [currentChapter, chapterId, updateProgress]
   );
 
-  // On-demand chunk generation when a chunk is needed but not yet generated
+  // On-demand chunk generation when a chunk is needed during playback
   const handleChunkNeeded = useCallback(
     async (chunkIndex: number) => {
       if (!chapterId) return;
@@ -98,12 +125,13 @@ export default function ReaderPage() {
         bookId,
         chapterId,
         chunkIndex,
+        providerId: tts.providerId || undefined,
         voiceId: tts.voiceId,
-        settings: { speed: tts.speed, temperature: tts.temperature },
+        settings: tts.settings,
       });
       await refetchChunks();
     },
-    [bookId, chapterId, generateChunk, refetchChunks, tts.voiceId, tts.speed, tts.temperature]
+    [bookId, chapterId, generateChunk, refetchChunks, tts.providerId, tts.voiceId, tts.settings]
   );
 
   useEffect(() => {
@@ -112,15 +140,25 @@ export default function ReaderPage() {
     }
   }, [isAuthenticated, authLoading, router]);
 
-  // Restore progress on mount
+  // Support deep-link ?chapterId=... from Notifications / Audio Progress
   useEffect(() => {
+    if (!requestedChapterId || !structure?.chapters?.length) return;
+    const idx = structure.chapters.findIndex((c: any) => c.id === requestedChapterId);
+    if (idx >= 0) {
+      setCurrentChapter(idx);
+      setIsProgressRestored(true);
+    }
+  }, [requestedChapterId, structure]);
+
+  // Restore progress on mount (unless deep-linked to a specific chapter)
+  useEffect(() => {
+    if (requestedChapterId) return;
     if (progress && !isProgressRestored) {
       setCurrentChapter(progress.chapterIndex);
       setCurrentScrollProgress(progress.scrollPosition || 0);
       const restoredMode = progress.mode === 'audio' ? 'listening' : 'reading';
       setMode(restoredMode);
 
-      // Restore audio position if in listening mode
       if (restoredMode === 'listening' && progress.audioTimestamp !== undefined) {
         setCurrentAudioTime(progress.audioTimestamp);
         if (progress.audioChunkId) {
@@ -130,7 +168,31 @@ export default function ReaderPage() {
 
       setIsProgressRestored(true);
     }
-  }, [progress, isProgressRestored]);
+  }, [progress, isProgressRestored, requestedChapterId]);
+
+  // Prompt user once per book/session if book has no generated audio and no active jobs
+  useEffect(() => {
+    if (!isOnline || !bookAudioStatus || !structure?.chapters?.length) return;
+    if (promptedBooksRef.current.has(bookId)) return;
+
+    const sessionKey = `chapter_audio_prompted_${bookId}`;
+    if (typeof window !== 'undefined' && sessionStorage.getItem(sessionKey) === '1') {
+      promptedBooksRef.current.add(bookId);
+      return;
+    }
+
+    const hasAnyActiveJob = bookAudioStatus.chapters.some(
+      (c) => c.activeJobStatus === 'scheduled' || c.activeJobStatus === 'processing'
+    );
+
+    if (!bookAudioStatus.hasAudio && !hasAnyActiveJob) {
+      promptedBooksRef.current.add(bookId);
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem(sessionKey, '1');
+      }
+      setShowNoAudioPrompt(true);
+    }
+  }, [bookId, bookAudioStatus, structure, isOnline]);
 
   // Save progress on unmount
   useEffect(() => {
@@ -173,115 +235,17 @@ export default function ReaderPage() {
     }
   }, [isOnline, mode]);
 
+  // If restored in listening mode on a chapter with no audio yet, gracefully stay in reading mode
+  useEffect(() => {
+    if (mode === 'listening' && audioChunks !== undefined && audioChunks.length === 0) {
+      setMode('reading');
+      setIsAudioPlaying(false);
+    }
+  }, [mode, audioChunks]);
+
   const hasReadableText =
     Boolean(chapter?.textContent?.trim()) ||
     (Array.isArray(chapter?.paragraphs) && chapter.paragraphs.length > 0);
-
-  // Generate audio when switching to listening mode (with guard against empty chapters)
-  useEffect(() => {
-    if (mode !== 'listening' || !chapterId || chapterLoading) return;
-
-    if (chapter && !hasReadableText) {
-      setMode('reading');
-      setIsAudioPlaying(false);
-      updateProgress({
-        chapterIndex: currentChapter,
-        chapterId,
-        mode: 'reading',
-      });
-      return;
-    }
-
-    const generateAudioIfNeeded = async () => {
-      const needsGeneration =
-        audioChunks !== undefined &&
-        (audioChunks.length === 0 ||
-          (audioChunks[0]?.voiceId && audioChunks[0].voiceId !== tts.voiceId));
-
-      if (!needsGeneration) return;
-
-      const attemptKey = `${chapterId}:${tts.voiceId}`;
-      if (attemptedGenerationKeyRef.current === attemptKey) {
-        return;
-      }
-      attemptedGenerationKeyRef.current = attemptKey;
-
-      try {
-        const result = await generate({
-          bookId,
-          chapterId,
-          voiceId: tts.voiceId,
-          settings: {
-            speed: tts.speed,
-            temperature: tts.temperature,
-          },
-        });
-        if (!result?.chunks || result.chunks.length === 0) {
-          setMode('reading');
-          setIsAudioPlaying(false);
-          updateProgress({
-            chapterIndex: currentChapter,
-            chapterId,
-            mode: 'reading',
-          });
-          return;
-        }
-        await refetchChunks();
-      } catch (error) {
-        console.error('Failed to generate audio:', error);
-        setMode('reading');
-        setIsAudioPlaying(false);
-        updateProgress({
-          chapterIndex: currentChapter,
-          chapterId,
-          mode: 'reading',
-        });
-      }
-    };
-
-    generateAudioIfNeeded();
-  }, [
-    mode,
-    chapterId,
-    chapter,
-    chapterLoading,
-    hasReadableText,
-    audioChunks,
-    generate,
-    bookId,
-    refetchChunks,
-    tts.voiceId,
-    tts.speed,
-    tts.temperature,
-    currentChapter,
-    updateProgress,
-  ]);
-
-  // Poll for new chunks while in listening mode (background generation)
-  useEffect(() => {
-    if (mode !== 'listening' || !chapterId) return;
-
-    let stableCount = 0;
-    let lastChunkCount = audioChunks?.length || 0;
-
-    const pollInterval = setInterval(() => {
-      refetchChunks().then(() => {
-        const currentCount = audioChunks?.length || 0;
-        if (currentCount === lastChunkCount) {
-          stableCount++;
-          // Stop polling after chunk count is stable for 3 cycles (9 seconds)
-          if (stableCount >= 3) {
-            clearInterval(pollInterval);
-          }
-        } else {
-          stableCount = 0;
-          lastChunkCount = currentCount;
-        }
-      });
-    }, 3000);
-
-    return () => clearInterval(pollInterval);
-  }, [mode, chapterId, refetchChunks, audioChunks?.length]);
 
   const handleAutoPlayHandled = useCallback(() => {
     setAutoPlayAudio(false);
@@ -290,12 +254,22 @@ export default function ReaderPage() {
   const handleModeChange = useCallback(
     (newMode: ReaderMode) => {
       const oldMode = mode;
+
       if (newMode === 'listening') {
-        attemptedGenerationKeyRef.current = null;
+        // If current chapter has no generated audio yet, guide user via async flow
+        if (!audioChunks || audioChunks.length === 0) {
+          if (currentChapterJobActive) {
+            setToastMessage('Audio is currently being generated for this chapter.');
+          } else {
+            setShowChapterSelect(true);
+          }
+          return;
+        }
       } else {
         setIsAudioPlaying(false);
         setAutoPlayAudio(false);
       }
+
       setMode(newMode);
 
       const chapterText = chapter?.paragraphs?.map((p: any) => p.text).join('\n\n') || '';
@@ -354,10 +328,20 @@ export default function ReaderPage() {
         mode: newMode === 'reading' ? 'reading' : 'audio',
       });
     },
-    [mode, chapter, audioChunks, currentScrollProgress, currentChapter, chapterId, progress, updateProgress]
+    [
+      mode,
+      chapter,
+      audioChunks,
+      currentChapterJobActive,
+      currentScrollProgress,
+      currentChapter,
+      chapterId,
+      progress,
+      updateProgress,
+    ]
   );
 
-  // Allow pressing Space in reading mode to switch to listening mode and start playing
+  // Allow pressing Space in reading mode to switch to listening mode when audio exists
   useEffect(() => {
     if (mode !== 'reading') return;
 
@@ -369,7 +353,13 @@ export default function ReaderPage() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target) || e.repeat) return;
-      if ((e.code === 'Space' || e.key === ' ') && isOnline && hasReadableText) {
+      if (
+        (e.code === 'Space' || e.key === ' ') &&
+        isOnline &&
+        hasReadableText &&
+        audioChunks &&
+        audioChunks.length > 0
+      ) {
         e.preventDefault();
         setAutoPlayAudio(true);
         handleModeChange('listening');
@@ -377,7 +367,12 @@ export default function ReaderPage() {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (!isTypingTarget(e.target) && (e.code === 'Space' || e.key === ' ')) {
+      if (
+        !isTypingTarget(e.target) &&
+        (e.code === 'Space' || e.key === ' ') &&
+        audioChunks &&
+        audioChunks.length > 0
+      ) {
         e.preventDefault();
       }
     };
@@ -388,7 +383,7 @@ export default function ReaderPage() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [mode, isOnline, hasReadableText, handleModeChange]);
+  }, [mode, isOnline, hasReadableText, audioChunks, handleModeChange]);
 
   if (authLoading || bookLoading) {
     return (
@@ -452,10 +447,67 @@ export default function ReaderPage() {
             setShowNav(false);
           }}
           onClose={() => setShowNav(false)}
+          onGenerateAudio={isOnline ? () => setShowChapterSelect(true) : undefined}
         />
       )}
 
-      {/* Unified reading content - same UI for both modes */}
+      {/* Subtle top-right action to generate audio if current chapter has none */}
+      {isOnline &&
+        mode === 'reading' &&
+        hasReadableText &&
+        !currentChapterHasAudio &&
+        !chapterLoading && (
+          <div className="fixed top-4 right-4 z-30">
+            {currentChapterJobActive ? (
+              <Link
+                href="/audio-progress"
+                className="inline-flex items-center gap-2 h-9 px-3.5 rounded-full bg-[hsl(var(--reader-bg))]/90 backdrop-blur-md border border-[hsl(var(--reader-text))]/15 text-xs font-medium text-[hsl(var(--reader-text))]/80 hover:text-[hsl(var(--reader-text))] shadow-lg transition-all"
+              >
+                <AudioLines className="w-3.5 h-3.5 text-amber-500 animate-pulse" />
+                Generating audio...
+              </Link>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowChapterSelect(true)}
+                className="inline-flex items-center gap-2 h-9 px-3.5 rounded-full bg-[hsl(var(--reader-bg))]/90 backdrop-blur-md border border-[hsl(var(--reader-text))]/15 text-xs font-medium text-[hsl(var(--reader-text))]/80 hover:text-[hsl(var(--reader-text))] hover:border-[hsl(var(--reader-text))]/30 shadow-lg transition-all"
+              >
+                <Headphones className="w-3.5 h-3.5" />
+                Generate Audio
+              </button>
+            )}
+          </div>
+        )}
+
+      {/* Subtle toast banner after queuing audio jobs */}
+      {toastMessage && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-xl">
+          <div className="flex items-center justify-between gap-4 px-4 py-3 rounded-2xl bg-[#1a1410]/95 backdrop-blur-xl border border-white/15 text-white shadow-2xl">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AudioLines className="w-4 h-4 text-amber-400 shrink-0" />
+              <p className="text-xs sm:text-sm text-white/90 leading-snug">{toastMessage}</p>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <Link
+                href="/audio-progress"
+                className="inline-flex items-center text-xs sm:text-sm font-semibold text-amber-400 hover:text-amber-300 whitespace-nowrap leading-none transition-colors"
+              >
+                Audio Progress
+              </Link>
+              <button
+                type="button"
+                onClick={() => setToastMessage(null)}
+                className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-white/50 hover:text-white hover:bg-white/10 transition-colors"
+                aria-label="Dismiss"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unified reading content */}
       <div className="pb-24">
         <ReadAlongView
           chapter={chapter}
@@ -469,30 +521,8 @@ export default function ReaderPage() {
         />
       </div>
 
-      {/* In-place loading overlay for audio generation */}
-      {isGenerating && (
-        <div className="fixed inset-0 z-40 pointer-events-none">
-          {/* Dim backdrop */}
-          <div className="absolute inset-0 bg-[hsl(var(--reader-bg))]/60 backdrop-blur-[2px] transition-opacity duration-300" />
-          {/* Chiclet */}
-          <div className="absolute bottom-24 left-1/2 -translate-x-1/2 pointer-events-auto">
-            <div className="flex items-center gap-3 px-5 py-3 rounded-2xl bg-[hsl(var(--reader-bg))] backdrop-blur-xl border border-[hsl(var(--reader-text))]/10 shadow-2xl">
-              <div className="w-5 h-5 border-2 border-[hsl(var(--reader-accent))]/20 border-t-[hsl(var(--reader-accent))] rounded-full animate-spin" />
-              <div className="flex flex-col">
-                <p className="text-sm font-semibold text-[hsl(var(--reader-text))]">
-                  Preparing audio...
-                </p>
-                <p className="text-xs text-[hsl(var(--reader-text))]/50">
-                  This will only take a moment
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Controls - always keep controls visible so empty chapters never trap the user */}
-      {mode === 'listening' && audioChunks && audioChunks.length > 0 && !isGenerating ? (
+      {/* Controls */}
+      {mode === 'listening' && audioChunks && audioChunks.length > 0 ? (
         <AudioPlayer
           bookId={bookId}
           chapterId={chapterId || ''}
@@ -533,6 +563,34 @@ export default function ReaderPage() {
               ? 'Listen mode requires an internet connection'
               : 'This section has no readable text'
           }
+        />
+      )}
+
+      {/* No-Audio Confirmation Pop-up */}
+      <GenerateAudioPromptModal
+        isOpen={showNoAudioPrompt}
+        bookTitle={book?.title}
+        onConfirm={() => {
+          setShowNoAudioPrompt(false);
+          setShowChapterSelect(true);
+        }}
+        onDismiss={() => setShowNoAudioPrompt(false)}
+      />
+
+      {/* Chapter Selection Modal */}
+      {structure && (
+        <ChapterSelectModal
+          isOpen={showChapterSelect}
+          bookId={bookId}
+          bookTitle={book?.title}
+          chapters={structure.chapters}
+          audioStatus={bookAudioStatus}
+          onClose={() => setShowChapterSelect(false)}
+          onJobsCreated={(count) => {
+            setToastMessage(
+              `Queued audio generation for ${count} chapter${count === 1 ? '' : 's'}.`
+            );
+          }}
         />
       )}
     </div>

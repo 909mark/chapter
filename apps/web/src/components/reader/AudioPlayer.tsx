@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Menu } from '@base-ui/react/menu';
 import {
   Play,
@@ -70,7 +70,22 @@ export function AudioPlayer({
   });
 
   const [isVisible, setIsVisible] = useState(true);
-  const [lastScrollY, setLastScrollY] = useState(0);
+  const lastScrollYRef = useRef(0);
+  const touchHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const playerStateRef = useRef({
+    chapterCurrentTime: state.chapterCurrentTime,
+    chapterDuration: state.chapterDuration,
+    volume: state.volume,
+  });
+  playerStateRef.current = {
+    chapterCurrentTime: state.chapterCurrentTime,
+    chapterDuration: state.chapterDuration,
+    volume: state.volume,
+  };
+
+  const controlsRef = useRef(controls);
+  controlsRef.current = controls;
 
   useEffect(() => {
     onPlayingChange?.(state.isPlaying);
@@ -89,7 +104,7 @@ export function AudioPlayer({
     }
   }, [autoPlay, chunks.length, state.isPlaying, state.isLoading, controls, onAutoPlayHandled]);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (bound once using refs for latest state/controls)
   useEffect(() => {
     const isTypingTarget = (target: EventTarget | null) =>
       target instanceof HTMLInputElement ||
@@ -102,10 +117,13 @@ export function AudioPlayer({
         return;
       }
 
+      const activeControls = controlsRef.current;
+      const activeState = playerStateRef.current;
+
       if (e.code === 'Space' || e.key === ' ') {
         e.preventDefault();
         if (!e.repeat) {
-          controls.togglePlay();
+          activeControls.togglePlay();
         }
         return;
       }
@@ -113,19 +131,21 @@ export function AudioPlayer({
       switch (e.code) {
         case 'ArrowLeft':
           e.preventDefault();
-          controls.seekChapter(Math.max(0, state.chapterCurrentTime - 10));
+          activeControls.seekChapter(Math.max(0, activeState.chapterCurrentTime - 10));
           break;
         case 'ArrowRight':
           e.preventDefault();
-          controls.seekChapter(Math.min(state.chapterDuration, state.chapterCurrentTime + 10));
+          activeControls.seekChapter(
+            Math.min(activeState.chapterDuration, activeState.chapterCurrentTime + 10)
+          );
           break;
         case 'ArrowUp':
           e.preventDefault();
-          controls.setVolume(Math.min(1, state.volume + 0.1));
+          activeControls.setVolume(Math.min(1, activeState.volume + 0.1));
           break;
         case 'ArrowDown':
           e.preventDefault();
-          controls.setVolume(Math.max(0, state.volume - 0.1));
+          activeControls.setVolume(Math.max(0, activeState.volume - 0.1));
           break;
       }
     };
@@ -143,7 +163,7 @@ export function AudioPlayer({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [controls, state.chapterCurrentTime, state.chapterDuration, state.volume]);
+  }, []);
 
   // Auto-hide on scroll down, show on scroll up
   useEffect(() => {
@@ -156,13 +176,13 @@ export function AudioPlayer({
 
           if (currentScrollY < 50) {
             setIsVisible(true);
-          } else if (currentScrollY < lastScrollY) {
+          } else if (currentScrollY < lastScrollYRef.current) {
             setIsVisible(true);
-          } else if (currentScrollY > lastScrollY && currentScrollY > 100) {
+          } else if (currentScrollY > lastScrollYRef.current && currentScrollY > 100) {
             setIsVisible(false);
           }
 
-          setLastScrollY(currentScrollY);
+          lastScrollYRef.current = currentScrollY;
           ticking = false;
         });
         ticking = true;
@@ -171,13 +191,16 @@ export function AudioPlayer({
 
     window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
-  }, [lastScrollY]);
+  }, []);
 
   // Show on touch (for mobile)
   useEffect(() => {
     const handleTouch = () => {
       setIsVisible(true);
-      setTimeout(() => {
+      if (touchHideTimeoutRef.current) {
+        clearTimeout(touchHideTimeoutRef.current);
+      }
+      touchHideTimeoutRef.current = setTimeout(() => {
         if (window.scrollY > 100) {
           setIsVisible(false);
         }
@@ -185,7 +208,12 @@ export function AudioPlayer({
     };
 
     document.addEventListener('touchstart', handleTouch, { passive: true });
-    return () => document.removeEventListener('touchstart', handleTouch);
+    return () => {
+      document.removeEventListener('touchstart', handleTouch);
+      if (touchHideTimeoutRef.current) {
+        clearTimeout(touchHideTimeoutRef.current);
+      }
+    };
   }, []);
 
   // Format time

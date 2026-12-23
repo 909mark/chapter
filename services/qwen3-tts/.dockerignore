@@ -1,0 +1,9 @@
+.venv/
+.cache/
+__pycache__/
+*.pyc
+app/
+runtime/
+model-*/
+*.wav
+!voices/*.wav

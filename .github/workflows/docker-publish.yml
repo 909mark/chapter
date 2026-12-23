@@ -29,9 +29,9 @@ jobs:
             context: .
             build-args: |
               NEXT_PUBLIC_API_URL=/api
-          - image: chapter-kokoro
-            dockerfile: services/kokoro/Dockerfile
-            context: services/kokoro
+          - image: chapter-tts-worker
+            dockerfile: apps/tts-worker/Dockerfile
+            context: .
 
     steps:
       - name: Checkout repository

@@ -1,7 +1,7 @@
 import { buildApp } from './app';
 import { config } from './core/config';
 import { connectDatabase, disconnectDatabase } from './core/database';
-import { disconnectRedis } from './core/redis';
+import { connectRedis, disconnectRedis } from './core/redis';
 import { ensureStorageDirectories } from './core/storage';
 
 async function start() {
@@ -12,10 +12,13 @@ async function start() {
     // Connect to database (continue even if it fails)
     try {
       await connectDatabase();
-    } catch (dbError) {
+    } catch {
       console.warn('⚠️  Database connection failed, server will start anyway');
       console.warn('   Some features may not work until database is fixed');
     }
+
+    // Connect to Redis non-fatally (reading works even if Redis is offline)
+    await connectRedis();
 
     // Build and start app
     const app = await buildApp();

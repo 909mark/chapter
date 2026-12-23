@@ -1,5 +1,11 @@
 import { fixEncodingIssues } from './text-cleanup';
 
+export interface WordTimestamp {
+  word: string;
+  start: number;
+  end: number;
+}
+
 export interface SentenceSpan {
   text: string;
   start: number;
@@ -24,6 +30,12 @@ export interface HighlightableChunk {
   endPosition: number;
   audioDuration: number;
   textContent?: string;
+  wordTimestamps?: WordTimestamp[];
+}
+
+export interface ChapterParagraph {
+  text: string;
+  startPosition?: number;
 }
 
 const ABBREVIATIONS = new Set([
@@ -160,15 +172,165 @@ export function estimateSentenceTiming(text: string, duration: number): TimedSen
   });
 }
 
+function normalizeWordToken(word: string): string {
+  return word.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/**
+ * Align sentences using optional provider-supplied word timestamps.
+ * Returns null if timestamps are missing or cannot be reliably aligned,
+ * allowing callers to seamlessly fall back to proportional estimation.
+ */
+export function alignSentencesWithWordTimestamps(
+  text: string,
+  duration: number,
+  wordTimestamps?: WordTimestamp[]
+): TimedSentence[] | null {
+  if (!wordTimestamps || wordTimestamps.length === 0 || duration <= 0) {
+    return null;
+  }
+
+  const sentences = splitIntoSentences(text);
+  if (sentences.length === 0) {
+    return null;
+  }
+
+  const normalizedTimestamps = wordTimestamps
+    .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.end >= w.start)
+    .map((w) => ({
+      token: normalizeWordToken(w.word),
+      start: Math.max(0, w.start),
+      end: Math.max(0, w.end),
+    }))
+    .filter((w) => w.token.length > 0);
+
+  if (normalizedTimestamps.length === 0) {
+    return null;
+  }
+
+  let tsCursor = 0;
+  let matchedSentences = 0;
+  const rawBounds: Array<{ startTime: number; endTime: number } | null> = [];
+
+  for (const sentence of sentences) {
+    const words = sentence.text
+      .split(/\s+/)
+      .map(normalizeWordToken)
+      .filter((w) => w.length > 0);
+
+    if (words.length === 0) {
+      rawBounds.push(null);
+      continue;
+    }
+
+    let firstMatchStart: number | null = null;
+    let lastMatchEnd: number | null = null;
+
+    for (const word of words) {
+      const searchLimit = Math.min(normalizedTimestamps.length, tsCursor + 6);
+      let foundIdx = -1;
+      for (let k = tsCursor; k < searchLimit; k++) {
+        if (normalizedTimestamps[k].token === word) {
+          foundIdx = k;
+          break;
+        }
+      }
+      if (foundIdx !== -1) {
+        const entry = normalizedTimestamps[foundIdx];
+        if (firstMatchStart === null) {
+          firstMatchStart = entry.start;
+        }
+        lastMatchEnd = entry.end;
+        tsCursor = foundIdx + 1;
+      }
+    }
+
+    if (firstMatchStart !== null && lastMatchEnd !== null) {
+      matchedSentences++;
+      rawBounds.push({ startTime: firstMatchStart, endTime: lastMatchEnd });
+    } else {
+      rawBounds.push(null);
+    }
+  }
+
+  // Require at least half of sentences to match word timestamps; otherwise fall back
+  if (matchedSentences < Math.ceil(sentences.length / 2)) {
+    return null;
+  }
+
+  // Fill any unmatched sentences and ensure monotonic, contiguous coverage over [0, duration]
+  const timed: TimedSentence[] = [];
+  for (let i = 0; i < sentences.length; i++) {
+    const prevEnd = i === 0 ? 0 : timed[i - 1].endTime;
+    const bound = rawBounds[i];
+
+    let startTime = bound ? Math.max(prevEnd, bound.startTime) : prevEnd;
+    let endTime: number;
+
+    if (i === sentences.length - 1) {
+      endTime = Math.max(duration, bound ? bound.endTime : startTime);
+    } else {
+      // Look ahead for next matched sentence start to bridge silence gaps cleanly
+      let nextStart: number | null = null;
+      for (let j = i + 1; j < sentences.length; j++) {
+        if (rawBounds[j]) {
+          nextStart = rawBounds[j]!.startTime;
+          break;
+        }
+      }
+      if (bound) {
+        endTime = nextStart !== null ? Math.max(bound.endTime, nextStart) : bound.endTime;
+      } else {
+        const remaining = sentences.length - i;
+        const target = nextStart !== null ? nextStart : duration;
+        endTime = startTime + Math.max(0, target - startTime) / remaining;
+      }
+    }
+
+    if (i === 0) {
+      startTime = 0;
+    }
+    if (endTime < startTime) {
+      endTime = startTime;
+    }
+
+    timed.push({
+      ...sentences[i],
+      startTime,
+      endTime,
+    });
+  }
+
+  return timed;
+}
+
 interface NormalizedParagraph {
   paragraphIndex: number;
   normalized: string;
   /** Maps normalized char index -> original cleaned paragraph char index */
   toOriginal: number[];
+  cleanedLength: number;
   /** Start offset inside the joined chapter normalized text */
   joinedStart: number;
   /** End offset (exclusive) inside the joined chapter normalized text */
   joinedEnd: number;
+}
+
+interface ChapterIndex {
+  normalizedParagraphs: NormalizedParagraph[];
+  joined: string;
+  firstParaStart?: number;
+  chunkOffsetCache: Map<string, number>;
+  sentenceRangeCache: Map<string, HighlightRange[]>;
+}
+
+interface CachedChunkTiming {
+  textContent: string;
+  audioDuration: number;
+  wordTimestamps?: WordTimestamp[];
+  timed: TimedSentence[];
+  cleanedChunk: string;
+  chunkNorm: string;
 }
 
 function normalizeWithMap(input: string): { normalized: string; toOriginal: number[] } {
@@ -203,34 +365,34 @@ function normalizePlain(input: string): string {
   return input.replace(/\s+/g, ' ').trim();
 }
 
-export function findActiveSentenceRanges(
-  paragraphs: Array<{ text: string; startPosition?: number }>,
-  chunk: HighlightableChunk | null | undefined,
-  currentTime: number
-): HighlightRange[] {
-  if (!chunk?.textContent || chunk.audioDuration <= 0 || paragraphs.length === 0) {
-    return [];
+// WeakMap cache for chapter normalization keyed by paragraphs array reference
+const chapterIndexCache = new WeakMap<ChapterParagraph[], ChapterIndex>();
+
+// Bounded cache for per-chunk sentence timing
+const CHUNK_TIMING_CACHE_LIMIT = 64;
+const chunkTimingCache = new Map<string, CachedChunkTiming>();
+
+// Counters exported for testing memoization behavior
+let chapterBuildCount = 0;
+let chunkTimingBuildCount = 0;
+
+export function __getTimingCacheStats() {
+  return { chapterBuildCount, chunkTimingBuildCount };
+}
+
+export function __resetTimingCaches() {
+  chunkTimingCache.clear();
+  chapterBuildCount = 0;
+  chunkTimingBuildCount = 0;
+}
+
+function getOrBuildChapterIndex(paragraphs: ChapterParagraph[]): ChapterIndex {
+  const cached = chapterIndexCache.get(paragraphs);
+  if (cached) {
+    return cached;
   }
 
-  const timed = estimateSentenceTiming(chunk.textContent, chunk.audioDuration);
-  if (timed.length === 0) {
-    return [];
-  }
-
-  const clampedTime = Math.max(0, Math.min(currentTime, chunk.audioDuration));
-  let activeIndex = timed.findIndex((s) => clampedTime < s.endTime);
-  if (activeIndex === -1) {
-    activeIndex = timed.length - 1;
-  }
-
-  const active = timed[activeIndex];
-  const cleanedChunk = fixEncodingIssues(chunk.textContent);
-  const activeBefore = normalizePlain(cleanedChunk.slice(0, active.start));
-  const activeNorm = normalizePlain(fixEncodingIssues(active.text));
-  if (!activeNorm) {
-    return [];
-  }
-
+  chapterBuildCount++;
   const normalizedParagraphs: NormalizedParagraph[] = [];
   const joinedParts: string[] = [];
   let joinedCursor = 0;
@@ -245,6 +407,7 @@ export function findActiveSentenceRanges(
       paragraphIndex: i,
       normalized,
       toOriginal,
+      cleanedLength: cleanedPara.length,
       joinedStart,
       joinedEnd,
     });
@@ -253,14 +416,94 @@ export function findActiveSentenceRanges(
     joinedCursor = joinedEnd + 1;
   }
 
-  const joined = joinedParts.join(' ');
+  const index: ChapterIndex = {
+    normalizedParagraphs,
+    joined: joinedParts.join(' '),
+    firstParaStart: paragraphs[0]?.startPosition,
+    chunkOffsetCache: new Map(),
+    sentenceRangeCache: new Map(),
+  };
+
+  chapterIndexCache.set(paragraphs, index);
+  return index;
+}
+
+function getOrBuildChunkTiming(chunk: HighlightableChunk): CachedChunkTiming | null {
+  if (!chunk.textContent || chunk.audioDuration <= 0) {
+    return null;
+  }
+
+  const cacheKey = `${chunk.id}|${chunk.audioDuration}|${chunk.textContent.length}|${chunk.wordTimestamps?.length ?? 0}`;
+  const cached = chunkTimingCache.get(cacheKey);
+  if (
+    cached &&
+    cached.textContent === chunk.textContent &&
+    cached.audioDuration === chunk.audioDuration &&
+    cached.wordTimestamps === chunk.wordTimestamps
+  ) {
+    return cached;
+  }
+
+  chunkTimingBuildCount++;
+  const timed =
+    alignSentencesWithWordTimestamps(chunk.textContent, chunk.audioDuration, chunk.wordTimestamps) ??
+    estimateSentenceTiming(chunk.textContent, chunk.audioDuration);
+
+  const cleanedChunk = fixEncodingIssues(chunk.textContent);
   const chunkNorm = normalizePlain(cleanedChunk);
 
-  // Locate the chunk in the joined chapter text (preferring the expected position)
+  const entry: CachedChunkTiming = {
+    textContent: chunk.textContent,
+    audioDuration: chunk.audioDuration,
+    wordTimestamps: chunk.wordTimestamps,
+    timed,
+    cleanedChunk,
+    chunkNorm,
+  };
+
+  if (chunkTimingCache.size >= CHUNK_TIMING_CACHE_LIMIT) {
+    const oldestKey = chunkTimingCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      chunkTimingCache.delete(oldestKey);
+    }
+  }
+  chunkTimingCache.set(cacheKey, entry);
+  return entry;
+}
+
+/**
+ * Binary search for the active sentence index in O(log S).
+ */
+function findActiveSentenceIndex(timed: TimedSentence[], clampedTime: number): number {
+  let lo = 0;
+  let hi = timed.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (clampedTime < timed[mid].endTime) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
+}
+
+function locateChunkInChapter(
+  chapterIndex: ChapterIndex,
+  chunk: HighlightableChunk,
+  chunkNorm: string
+): number {
+  const offsetKey = `${chunk.id}|${chunk.startPosition}|${chunkNorm.length}`;
+  const cachedOffset = chapterIndex.chunkOffsetCache.get(offsetKey);
+  if (cachedOffset !== undefined) {
+    return cachedOffset;
+  }
+
+  const { joined, firstParaStart } = chapterIndex;
   let chunkStartInJoined = -1;
+
   if (chunkNorm.length > 0) {
     const anchor = chunkNorm.slice(0, Math.min(80, chunkNorm.length));
-    const firstParaStart = paragraphs[0].startPosition;
     const relativeHint =
       typeof firstParaStart === 'number' ? Math.max(0, chunk.startPosition - firstParaStart) : -1;
 
@@ -276,6 +519,47 @@ export function findActiveSentenceRanges(
       chunkStartInJoined = joined.indexOf(anchor);
     }
   }
+
+  chapterIndex.chunkOffsetCache.set(offsetKey, chunkStartInJoined);
+  return chunkStartInJoined;
+}
+
+export function findActiveSentenceRanges(
+  paragraphs: ChapterParagraph[],
+  chunk: HighlightableChunk | null | undefined,
+  currentTime: number
+): HighlightRange[] {
+  if (!chunk?.textContent || chunk.audioDuration <= 0 || paragraphs.length === 0) {
+    return [];
+  }
+
+  const chunkTiming = getOrBuildChunkTiming(chunk);
+  if (!chunkTiming || chunkTiming.timed.length === 0) {
+    return [];
+  }
+
+  const { timed, cleanedChunk, chunkNorm } = chunkTiming;
+  const clampedTime = Math.max(0, Math.min(currentTime, chunk.audioDuration));
+  const activeIndex = findActiveSentenceIndex(timed, clampedTime);
+
+  const chapterIndex = getOrBuildChapterIndex(paragraphs);
+  const sentenceKey = `${chunk.id}:${activeIndex}`;
+  const rangeCacheKey = `${sentenceKey}|${chunk.audioDuration}|${chunk.textContent.length}|${chunk.wordTimestamps?.length ?? 0}`;
+
+  const cachedRanges = chapterIndex.sentenceRangeCache.get(rangeCacheKey);
+  if (cachedRanges) {
+    return cachedRanges;
+  }
+
+  const active = timed[activeIndex];
+  const activeNorm = normalizePlain(fixEncodingIssues(active.text));
+  if (!activeNorm) {
+    return [];
+  }
+
+  const activeBefore = normalizePlain(cleanedChunk.slice(0, active.start));
+  const chunkStartInJoined = locateChunkInChapter(chapterIndex, chunk, chunkNorm);
+  const { joined, normalizedParagraphs } = chapterIndex;
 
   // Locate the active sentence inside the chunk's region, or fall back to chapter search
   const expectedSentenceOffset =
@@ -296,16 +580,19 @@ export function findActiveSentenceRanges(
     sentenceStartInJoined = joined.indexOf(activeNorm);
   }
   if (sentenceStartInJoined === -1) {
+    chapterIndex.sentenceRangeCache.set(rangeCacheKey, []);
     return [];
   }
 
   const sentenceEndInJoined = sentenceStartInJoined + activeNorm.length;
   const ranges: HighlightRange[] = [];
-  const sentenceKey = `${chunk.id}:${activeIndex}`;
 
   for (const para of normalizedParagraphs) {
-    if (para.joinedEnd <= sentenceStartInJoined || para.joinedStart >= sentenceEndInJoined) {
+    if (para.joinedEnd <= sentenceStartInJoined) {
       continue;
+    }
+    if (para.joinedStart >= sentenceEndInJoined) {
+      break;
     }
 
     const normStart = Math.max(0, sentenceStartInJoined - para.joinedStart);
@@ -314,8 +601,7 @@ export function findActiveSentenceRanges(
 
     const origStart = para.toOriginal[normStart] ?? 0;
     const origLastChar = para.toOriginal[normEnd - 1];
-    const origEnd =
-      origLastChar !== undefined ? origLastChar + 1 : fixEncodingIssues(paragraphs[para.paragraphIndex].text).length;
+    const origEnd = origLastChar !== undefined ? origLastChar + 1 : para.cleanedLength;
 
     ranges.push({
       paragraphIndex: para.paragraphIndex,
@@ -325,5 +611,6 @@ export function findActiveSentenceRanges(
     });
   }
 
+  chapterIndex.sentenceRangeCache.set(rangeCacheKey, ranges);
   return ranges;
 }

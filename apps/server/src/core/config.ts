@@ -8,11 +8,13 @@ export const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
 
   database: {
-    url: process.env.DATABASE_URL || 'postgresql://chapter:password@localhost:5432/chapter',
+    url: process.env.DATABASE_URL || 'file:./data/chapter.db',
   },
 
   redis: {
     url: process.env.REDIS_URL || 'redis://localhost:6379',
+    ttsJobQueueKey: process.env.TTS_JOB_QUEUE_KEY || 'chapter:tts:jobs',
+    userEventsChannelPrefix: process.env.USER_EVENTS_CHANNEL_PREFIX || 'chapter:events:user:',
   },
 
   jwt: {
@@ -22,13 +24,38 @@ export const config = {
 
   storage: {
     booksPath: process.env.BOOK_STORAGE_PATH || path.join(process.cwd(), 'storage', 'books'),
-    audioPath: process.env.AUDIO_CACHE_PATH || path.join(process.cwd(), 'storage', 'audio'),
+    audioPath:
+      process.env.AUDIO_STORAGE_DIR ||
+      process.env.AUDIO_CACHE_PATH ||
+      path.join(process.cwd(), 'storage', 'audio'),
     audioCacheMaxSize: parseInt(process.env.AUDIO_CACHE_MAX_SIZE || '10737418240', 10),
   },
 
   tts: {
-    kokoroServiceUrl: process.env.KOKORO_SERVICE_URL || 'http://kokoro:5000',
-    defaultVoice: process.env.TTS_DEFAULT_VOICE || 'af_bella',
+    defaultProvider: process.env.TTS_DEFAULT_PROVIDER || '',
+    defaultVoice: process.env.TTS_DEFAULT_VOICE || '',
+    enableMock: process.env.TTS_ENABLE_MOCK !== 'false',
+    httpProvider: {
+      url: process.env.TTS_PROVIDER_URL || '',
+      id: process.env.TTS_PROVIDER_ID || 'http',
+      displayName: process.env.TTS_PROVIDER_NAME || 'External TTS',
+      apiKey: process.env.TTS_PROVIDER_API_KEY || '',
+      defaultVoice: process.env.TTS_PROVIDER_DEFAULT_VOICE || process.env.TTS_DEFAULT_VOICE || '',
+      outputFormat: process.env.TTS_PROVIDER_OUTPUT_FORMAT || 'wav',
+      maxChunkChars: parseInt(
+        process.env.TTS_CHUNK_MAX_CHARS || process.env.TTS_PROVIDER_MAX_CHUNK_CHARS || '300',
+        10
+      ),
+      timeoutMs: parseInt(process.env.TTS_REQUEST_TIMEOUT_MS || '600000', 10),
+      supportsWordTimestamps: process.env.TTS_PROVIDER_WORD_TIMESTAMPS === 'true',
+      configSchemaJson: process.env.TTS_PROVIDER_CONFIG_SCHEMA || '',
+    },
+    openai: {
+      apiKey: process.env.OPENAI_API_KEY || '',
+      baseUrl: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
+      defaultModel: process.env.OPENAI_TTS_MODEL || 'tts-1',
+      defaultVoice: process.env.OPENAI_TTS_VOICE || 'alloy',
+    },
   },
 
   library: {

@@ -31,6 +31,11 @@ export function ReadAlongView({
   const restoreTimeouts = useRef<NodeJS.Timeout[]>([]);
   const lastScrolledSentenceRef = useRef<string | null>(null);
 
+  const cleanedParagraphs = useMemo(() => {
+    if (!Array.isArray(chapter?.paragraphs)) return [];
+    return chapter.paragraphs.map((paragraph: any) => fixEncodingIssues(paragraph.text));
+  }, [chapter?.paragraphs]);
+
   const activeRanges = useMemo(() => {
     if (!highlightActive || !chapter?.paragraphs || !activeChunk) {
       return [];
@@ -180,8 +185,7 @@ export function ReadAlongView({
 
         {hasParagraphs ? (
           <div className="space-y-6">
-            {chapter.paragraphs.map((paragraph: any, pIndex: number) => {
-              const cleanedText = fixEncodingIssues(paragraph.text);
+            {cleanedParagraphs.map((cleanedText: string, pIndex: number) => {
               const range = activeRangeByParagraph.get(pIndex);
 
               return (

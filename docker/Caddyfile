@@ -10,6 +10,11 @@
 #
 # Example for production:
 #   yourdomain.com {
+#       handle /api/events {
+#           reverse_proxy server:3001 {
+#               flush_interval -1
+#           }
+#       }
 #       handle /api/* {
 #           reverse_proxy server:3001
 #       }
@@ -19,6 +24,13 @@
 #   }
 
 :80 {
+    # SSE event stream - disable buffering so events flush immediately
+    handle /api/events {
+        reverse_proxy server:3001 {
+            flush_interval -1
+        }
+    }
+
     # API routes - proxy to Fastify server
     handle /api/* {
         reverse_proxy server:3001

@@ -8,9 +8,10 @@ import { BookCard } from '@/components/library/book-card';
 import { UploadingBookCard } from '@/components/library/uploading-book-card';
 import { UploadButton } from '@/components/library/upload-button';
 import { Bookshelf } from '@/components/library/bookshelf';
+import { AppNav } from '@/components/layout/AppNav';
 import { Select } from '@base-ui/react/select';
 import { Slider } from '@base-ui/react/slider';
-import { Settings, Search, X, ChevronDown, Check, Star, WifiOff } from 'lucide-react';
+import { Search, X, ChevronDown, Check, Star, WifiOff } from 'lucide-react';
 
 function BookScaleSlider({
   value,
@@ -102,7 +103,7 @@ function smartMatch(book: any, query: string): boolean {
 
 export default function LibraryPage() {
   const router = useRouter();
-  const { isAuthenticated, isLoading: authLoading, user, logout } = useAuth();
+  const { isAuthenticated, isLoading: authLoading } = useAuth();
   const {
     books,
     isLoading: booksLoading,
@@ -328,107 +329,92 @@ export default function LibraryPage() {
         </div>
       )}
 
-      <header
-        className={`fixed top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/60 via-black/40 to-transparent backdrop-blur-xl border-b border-white/5 transition-all duration-300 ease-out ${
-          isHeaderVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0'
-        }`}
-      >
-        <div className="max-w-[1400px] mx-auto px-[1.5rem] md:px-[3rem] py-4">
-          <div className="flex items-center justify-between gap-4">
-            {books.length > 0 && (
-              <div className="flex items-center gap-3 flex-1 max-w-2xl">
-                <div className="relative flex-1">
-                  <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-[18px] h-[18px] text-white/40" />
-                  <input
-                    type="text"
-                    placeholder="Search books..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full h-11 pl-11 pr-10 rounded-full bg-white/5 text-white placeholder:text-white/40 text-sm focus:outline-none focus:bg-white/10 transition-all duration-300 border border-white/0 focus:border-white/10"
-                  />
-                  {searchQuery && (
-                    <button
-                      onClick={() => setSearchQuery('')}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center rounded-full hover:bg-white/10 text-white/40 hover:text-white/80 transition-all duration-300"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-                <button
-                  onClick={() => setShowFavoritesOnly(!showFavoritesOnly)}
-                  className={`flex items-center justify-center w-11 h-11 rounded-full transition-all duration-300 shrink-0 ${
-                    showFavoritesOnly
-                      ? 'bg-amber-500 hover:bg-amber-600 text-white'
-                      : 'bg-white/5 hover:bg-white/10 text-white/60 hover:text-white/90 border border-white/0 hover:border-white/10'
-                  }`}
-                  title={showFavoritesOnly ? 'Show all books' : 'Show favorites only'}
-                >
-                  <Star
-                    className={`w-[18px] h-[18px] ${showFavoritesOnly ? 'fill-current' : ''}`}
-                  />
-                </button>
-                <Select.Root
-                  value={sortBy}
-                  onValueChange={(value) => value && setSortBy(value as any)}
-                >
-                  <Select.Trigger className="flex items-center gap-2 h-11 px-4 rounded-full bg-white/5 hover:bg-white/10 text-white/90 text-sm transition-all duration-300 cursor-pointer shrink-0 border border-white/0 hover:border-white/10 capitalize">
-                    <Select.Value />
-                    <Select.Icon>
-                      <ChevronDown className="w-4 h-4 text-white/50" />
-                    </Select.Icon>
-                  </Select.Trigger>
-                  <Select.Portal>
-                    <Select.Positioner sideOffset={4} className="z-50">
-                      <Select.Popup className="min-w-[160px] rounded-2xl border border-white/10 bg-black/95 backdrop-blur-xl p-2 shadow-2xl">
-                        {[
-                          { value: 'added', label: 'Date added' },
-                          { value: 'recent', label: 'Recently read' },
-                          { value: 'title', label: 'Title' },
-                          { value: 'author', label: 'Author' },
-                        ].map((option) => (
-                          <Select.Item
-                            key={option.value}
-                            value={option.value}
-                            className="flex items-center justify-between px-4 py-2.5 rounded-xl cursor-pointer outline-none text-sm text-white/90 data-[highlighted]:bg-white/10 transition-all duration-200"
-                          >
-                            <Select.ItemText>{option.label}</Select.ItemText>
-                            <Select.ItemIndicator>
-                              <Check className="w-4 h-4 text-white/90" />
-                            </Select.ItemIndicator>
-                          </Select.Item>
-                        ))}
-                      </Select.Popup>
-                    </Select.Positioner>
-                  </Select.Portal>
-                </Select.Root>
+      <AppNav
+        fixed
+        visible={isHeaderVisible}
+        rightActions={!isOfflineMode ? <UploadButton variant="shelf" /> : undefined}
+        subBar={
+          books.length > 0 ? (
+            <div className="flex items-center gap-3 max-w-2xl">
+              <div className="relative flex-1">
+                <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-[18px] h-[18px] text-white/40" />
+                <input
+                  type="text"
+                  placeholder="Search books..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full h-10 pl-11 pr-10 rounded-full bg-white/5 text-white placeholder:text-white/40 text-sm focus:outline-none focus:bg-white/10 transition-all duration-300 border border-white/0 focus:border-white/10"
+                />
+                {searchQuery && (
+                  <button
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center rounded-full hover:bg-white/10 text-white/40 hover:text-white/80 transition-all duration-300"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
-            )}
-
-            <div className="flex items-center gap-3 shrink-0">
-              {!isOfflineMode && <UploadButton variant="shelf" />}
               <button
-                onClick={() => router.push('/settings')}
-                className="w-10 h-10 flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-white/60 hover:text-white/90 transition-all duration-300 hover:scale-105 active:scale-95"
+                onClick={() => setShowFavoritesOnly(!showFavoritesOnly)}
+                className={`flex items-center justify-center w-10 h-10 rounded-full transition-all duration-300 shrink-0 ${
+                  showFavoritesOnly
+                    ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                    : 'bg-white/5 hover:bg-white/10 text-white/60 hover:text-white/90 border border-white/0 hover:border-white/10'
+                }`}
+                title={showFavoritesOnly ? 'Show all books' : 'Show favorites only'}
               >
-                <Settings className="w-[18px] h-[18px]" />
+                <Star
+                  className={`w-[18px] h-[18px] ${showFavoritesOnly ? 'fill-current' : ''}`}
+                />
               </button>
-              <button
-                onClick={logout}
-                className="h-10 px-5 rounded-full bg-white/5 hover:bg-white/10 text-white/90 text-sm font-medium transition-all duration-300 hover:scale-105 active:scale-95 hidden sm:flex items-center"
+              <Select.Root
+                value={sortBy}
+                onValueChange={(value) => value && setSortBy(value as any)}
               >
-                Sign out
-              </button>
+                <Select.Trigger className="flex items-center gap-2 h-10 px-4 rounded-full bg-white/5 hover:bg-white/10 text-white/90 text-sm transition-all duration-300 cursor-pointer shrink-0 border border-white/0 hover:border-white/10 capitalize">
+                  <Select.Value />
+                  <Select.Icon>
+                    <ChevronDown className="w-4 h-4 text-white/50" />
+                  </Select.Icon>
+                </Select.Trigger>
+                <Select.Portal>
+                  <Select.Positioner sideOffset={4} className="z-50">
+                    <Select.Popup className="min-w-[160px] rounded-2xl border border-white/10 bg-black/95 backdrop-blur-xl p-2 shadow-2xl">
+                      {[
+                        { value: 'added', label: 'Date added' },
+                        { value: 'recent', label: 'Recently read' },
+                        { value: 'title', label: 'Title' },
+                        { value: 'author', label: 'Author' },
+                      ].map((option) => (
+                        <Select.Item
+                          key={option.value}
+                          value={option.value}
+                          className="flex items-center justify-between px-4 py-2.5 rounded-xl cursor-pointer outline-none text-sm text-white/90 data-[highlighted]:bg-white/10 transition-all duration-200"
+                        >
+                          <Select.ItemText>{option.label}</Select.ItemText>
+                          <Select.ItemIndicator>
+                            <Check className="w-4 h-4 text-white/90" />
+                          </Select.ItemIndicator>
+                        </Select.Item>
+                      ))}
+                    </Select.Popup>
+                  </Select.Positioner>
+                </Select.Portal>
+              </Select.Root>
             </div>
-          </div>
-        </div>
-      </header>
+          ) : undefined
+        }
+      />
 
       {/* Offline Mode Banner */}
       {isOfflineMode && (
         <div
           className={`fixed top-0 left-0 right-0 z-30 transition-all duration-300 ease-out ${
-            isHeaderVisible ? 'translate-y-[72px]' : 'translate-y-0'
+            isHeaderVisible
+              ? books.length > 0
+                ? 'translate-y-[116px]'
+                : 'translate-y-[64px]'
+              : 'translate-y-0'
           }`}
         >
           <div className="bg-amber-500/90 backdrop-blur-sm border-b border-amber-600/50">
@@ -445,7 +431,7 @@ export default function LibraryPage() {
 
       {/* Main Content */}
       <main
-        className={`pt-20 ${isOfflineMode ? 'mt-10' : ''}`}
+        className={`${books.length > 0 ? 'pt-32' : 'pt-20'} ${isOfflineMode ? 'mt-10' : ''}`}
         style={{ ['--book-scale' as string]: bookScale }}
       >
         {allItems.length === 0 && searchQuery ? (

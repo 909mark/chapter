@@ -1,6 +1,38 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import type { WordTimestamp } from '../sentence-timing';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+function getApiUrl(): string {
+  return process.env.NEXT_PUBLIC_API_URL || '/api';
+}
+
+function getAuthHeaders(): HeadersInit {
+  if (typeof window === 'undefined') return {};
+  try {
+    const token = localStorage.getItem('chapter_token');
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
+function stopSourceNode(source: AudioBufferSourceNode | null): void {
+  if (!source) return;
+  source.onended = null;
+  try {
+    source.stop();
+  } catch {
+    // Ignore InvalidStateError if already stopped or never started
+  }
+  try {
+    source.disconnect();
+  } catch {
+    // Ignore if already disconnected
+  }
+}
+
+const UI_THROTTLE_MS = 100; // ~10Hz state & highlight updates
+const CACHE_WINDOW_BEHIND = 1;
+const CACHE_WINDOW_AHEAD = 2;
 
 export interface AudioChunk {
   id: string;
@@ -11,6 +43,7 @@ export interface AudioChunk {
   audioSize: number;
   voiceId: string;
   textContent?: string;
+  wordTimestamps?: WordTimestamp[];
 }
 
 export interface AudioPlayerState {
@@ -39,13 +72,8 @@ export interface UseAudioPlayerOptions {
   initialTime?: number;
 }
 
-interface DecodedChunk {
-  index: number;
-  buffer: AudioBuffer;
-}
-
 export function useAudioPlayer({
-  bookId,
+  bookId: _bookId,
   chapterId,
   chunks,
   onPositionChange,
@@ -60,19 +88,34 @@ export function useAudioPlayer({
   const currentSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const nextSourceRef = useRef<AudioBufferSourceNode | null>(null);
 
-  // Decoded audio buffer cache
+  // Bounded decoded audio buffer cache & deduplicated in-flight decode promises
   const decodedBuffersRef = useRef<Map<number, AudioBuffer>>(new Map());
-  const pendingDecodes = useRef<Set<number>>(new Set());
+  const inflightDecodesRef = useRef<Map<number, Promise<AudioBuffer | null>>>(new Map());
+
+  // Monotonic playback session token to prevent overlapping/orphaned audio streams
+  const playbackSessionIdRef = useRef<number>(0);
+  const chapterEpochRef = useRef<number>(0);
 
   // Playback tracking
-  const playbackStartTimeRef = useRef<number>(0); // AudioContext time when playback started
-  const chunkStartOffsetRef = useRef<number>(0); // Offset within current chunk when started
+  const playbackStartTimeRef = useRef<number>(0); // AudioContext time when current segment started
+  const chunkStartOffsetRef = useRef<number>(0); // Offset within current chunk when segment started
   const isPlayingRef = useRef<boolean>(false);
+  const speedRef = useRef<number>(1.0);
+  const volumeRef = useRef<number>(1.0);
   const currentChunkIndexRef = useRef<number>(0);
   const pendingChunkRef = useRef<number | null>(null);
   const animationFrameRef = useRef<number | null>(null);
+  const lastEmitTimeRef = useRef<number>(0);
   const hasInitializedRef = useRef<boolean>(false);
   const chunksRef = useRef<AudioChunk[]>(chunks);
+
+  // Latest callback refs so loops/closures never go stale or restart effects
+  const onPositionChangeRef = useRef(onPositionChange);
+  onPositionChangeRef.current = onPositionChange;
+  const onChunkChangeRef = useRef(onChunkChange);
+  onChunkChangeRef.current = onChunkChange;
+  const onChunkNeededRef = useRef(onChunkNeeded);
+  onChunkNeededRef.current = onChunkNeeded;
 
   const [state, setState] = useState<AudioPlayerState>({
     isPlaying: false,
@@ -89,380 +132,549 @@ export function useAudioPlayer({
   });
 
   // Keep chunks ref updated so closures always have latest
-  useEffect(() => {
-    chunksRef.current = chunks;
-  }, [chunks]);
+  chunksRef.current = chunks;
 
   // Calculate total chapter duration from all chunks
   const chapterDuration = chunks.reduce((total, chunk) => total + chunk.audioDuration, 0);
 
-  // Calculate time elapsed before a chunk
-  const getTimeBeforeChunk = useCallback(
-    (chunkIndex: number) => {
-      return chunks.slice(0, chunkIndex).reduce((total, chunk) => total + chunk.audioDuration, 0);
-    },
-    [chunks]
-  );
+  // Calculate time elapsed before a chunk (reads chunksRef for freshness)
+  const getTimeBeforeChunk = useCallback((chunkIndex: number) => {
+    const currentChunks = chunksRef.current;
+    let total = 0;
+    const limit = Math.min(chunkIndex, currentChunks.length);
+    for (let i = 0; i < limit; i++) {
+      total += currentChunks[i].audioDuration;
+    }
+    return total;
+  }, []);
+
+  // Stop and disconnect any active AudioBufferSourceNodes
+  const stopAllSources = useCallback(() => {
+    stopSourceNode(currentSourceRef.current);
+    currentSourceRef.current = null;
+    stopSourceNode(nextSourceRef.current);
+    nextSourceRef.current = null;
+  }, []);
+
+  // Keep only decoded buffers in [center - 1 .. center + 2] to bound PCM RAM usage
+  const evictDistantBuffers = useCallback((centerIndex: number) => {
+    const minKeep = centerIndex - CACHE_WINDOW_BEHIND;
+    const maxKeep = centerIndex + CACHE_WINDOW_AHEAD;
+    for (const key of decodedBuffersRef.current.keys()) {
+      if (key < minKeep || key > maxKeep) {
+        decodedBuffersRef.current.delete(key);
+      }
+    }
+  }, []);
 
   // Initialize AudioContext (must be done after user gesture)
   const ensureAudioContext = useCallback(() => {
     if (!audioContextRef.current) {
       audioContextRef.current = new AudioContext();
       gainNodeRef.current = audioContextRef.current.createGain();
+      gainNodeRef.current.gain.value = volumeRef.current;
       gainNodeRef.current.connect(audioContextRef.current.destination);
     }
     // Resume if suspended (browser autoplay policy)
     if (audioContextRef.current.state === 'suspended') {
-      audioContextRef.current.resume();
+      audioContextRef.current.resume().catch(() => {});
     }
     return audioContextRef.current;
   }, []);
 
-  // Fetch and decode a chunk
+  // Fetch and decode a chunk with deduplicated in-flight promise map
   const fetchAndDecodeChunk = useCallback(
     async (chunkIndex: number): Promise<AudioBuffer | null> => {
-      // Return cached if available
-      if (decodedBuffersRef.current.has(chunkIndex)) {
-        return decodedBuffersRef.current.get(chunkIndex)!;
+      const cached = decodedBuffersRef.current.get(chunkIndex);
+      if (cached) {
+        return cached;
       }
 
-      // Skip if already being decoded
-      if (pendingDecodes.current.has(chunkIndex)) {
-        // Wait for it to complete
-        return new Promise((resolve) => {
-          const checkInterval = setInterval(() => {
-            if (decodedBuffersRef.current.has(chunkIndex)) {
-              clearInterval(checkInterval);
-              resolve(decodedBuffersRef.current.get(chunkIndex)!);
-            }
-          }, 50);
-        });
+      const inflight = inflightDecodesRef.current.get(chunkIndex);
+      if (inflight) {
+        return inflight;
       }
 
-      const chunk = chunks[chunkIndex];
+      const chunk = chunksRef.current[chunkIndex];
       if (!chunk) return null;
 
       const ctx = ensureAudioContext();
-      pendingDecodes.current.add(chunkIndex);
+      const epoch = chapterEpochRef.current;
 
-      try {
-        const response = await fetch(`${API_URL}/tts/audio/${chunk.id}`);
-        if (!response.ok) throw new Error('Failed to fetch audio');
+      const decodePromise: Promise<AudioBuffer | null> = (async () => {
+        try {
+          const response = await fetch(`${getApiUrl()}/tts/audio/${chunk.id}`, {
+            headers: getAuthHeaders(),
+          });
+          if (!response.ok) {
+            throw new Error(`Failed to fetch audio (${response.status})`);
+          }
 
-        const arrayBuffer = await response.arrayBuffer();
-        const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+          const arrayBuffer = await response.arrayBuffer();
+          if (epoch !== chapterEpochRef.current) {
+            return null;
+          }
 
-        decodedBuffersRef.current.set(chunkIndex, audioBuffer);
-        pendingDecodes.current.delete(chunkIndex);
-        return audioBuffer;
-      } catch (error) {
-        pendingDecodes.current.delete(chunkIndex);
-        console.error(`[AudioPlayer] Failed to decode chunk ${chunkIndex}:`, error);
-        return null;
-      }
+          const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+          if (epoch !== chapterEpochRef.current) {
+            return null;
+          }
+
+          decodedBuffersRef.current.set(chunkIndex, audioBuffer);
+          evictDistantBuffers(currentChunkIndexRef.current);
+          return audioBuffer;
+        } catch (error) {
+          console.error(`[AudioPlayer] Failed to decode chunk ${chunkIndex}:`, error);
+          return null;
+        }
+      })().finally(() => {
+        if (inflightDecodesRef.current.get(chunkIndex) === decodePromise) {
+          inflightDecodesRef.current.delete(chunkIndex);
+        }
+      });
+
+      inflightDecodesRef.current.set(chunkIndex, decodePromise);
+      return decodePromise;
     },
-    [chunks, ensureAudioContext]
+    [ensureAudioContext, evictDistantBuffers]
   );
 
-  // Preload upcoming chunks
+  // Preload upcoming chunks within cache window
   const preloadChunks = useCallback(
-    (fromIndex: number, count: number = 2) => {
-      for (let i = fromIndex; i < Math.min(fromIndex + count, chunks.length); i++) {
-        if (!decodedBuffersRef.current.has(i) && !pendingDecodes.current.has(i)) {
-          fetchAndDecodeChunk(i);
+    (fromIndex: number, count: number = CACHE_WINDOW_AHEAD) => {
+      const totalChunks = chunksRef.current.length;
+      const limit = Math.min(fromIndex + count, totalChunks);
+      for (let i = fromIndex; i < limit; i++) {
+        if (!decodedBuffersRef.current.has(i) && !inflightDecodesRef.current.has(i)) {
+          void fetchAndDecodeChunk(i);
         }
       }
     },
-    [chunks.length, fetchAndDecodeChunk]
+    [fetchAndDecodeChunk]
   );
 
   // Preload new chunks when they arrive during playback
   const prevChunkCountRef = useRef(chunks.length);
   useEffect(() => {
     if (chunks.length > prevChunkCountRef.current && isPlayingRef.current) {
-      preloadChunks(currentChunkIndexRef.current + 1, 3);
+      preloadChunks(currentChunkIndexRef.current + 1, CACHE_WINDOW_AHEAD);
     }
     prevChunkCountRef.current = chunks.length;
   }, [chunks.length, preloadChunks]);
 
   // Schedule a chunk for playback
   const scheduleChunk = useCallback(
-    (chunkIndex: number, buffer: AudioBuffer, startOffset: number = 0, when: number = 0) => {
+    (buffer: AudioBuffer, startOffset: number = 0, when: number = 0) => {
       const ctx = audioContextRef.current;
       const gainNode = gainNodeRef.current;
       if (!ctx || !gainNode) return null;
 
       const source = ctx.createBufferSource();
       source.buffer = buffer;
-      source.playbackRate.value = state.speed;
+      source.playbackRate.value = speedRef.current;
       source.connect(gainNode);
 
-      // Calculate actual start time
       const startTime = when || ctx.currentTime;
+      const safeOffset =
+        buffer.duration > 0 ? Math.min(Math.max(0, startOffset), Math.max(0, buffer.duration - 0.001)) : 0;
 
-      source.start(startTime, startOffset);
+      source.start(startTime, safeOffset);
 
-      return { source, startTime, startOffset };
+      return { source, startTime, startOffset: safeOffset };
     },
-    [state.speed]
+    []
   );
+
+  // Compute accurate current offset within the active chunk from AudioContext clock
+  const getCurrentChunkTime = useCallback((): number => {
+    const chunkIndex = currentChunkIndexRef.current;
+    const chunk = chunksRef.current[chunkIndex];
+    if (!chunk) return chunkStartOffsetRef.current;
+
+    if (!isPlayingRef.current || !audioContextRef.current || !currentSourceRef.current || playbackStartTimeRef.current === 0) {
+      return Math.min(Math.max(0, chunkStartOffsetRef.current), chunk.audioDuration);
+    }
+
+    const elapsedReal = Math.max(0, audioContextRef.current.currentTime - playbackStartTimeRef.current);
+    const elapsedAudio = elapsedReal * speedRef.current;
+    return Math.min(Math.max(0, chunkStartOffsetRef.current + elapsedAudio), chunk.audioDuration);
+  }, []);
 
   // Play from a specific chunk and offset
   const playFromChunk = useCallback(
     async (chunkIndex: number, offsetWithinChunk: number = 0) => {
+      const sessionId = ++playbackSessionIdRef.current;
       const ctx = ensureAudioContext();
 
-      // Stop current playback
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {
-          // Ignore - might already be stopped
-        }
-        currentSourceRef.current = null;
-      }
-      if (nextSourceRef.current) {
-        try {
-          nextSourceRef.current.stop();
-        } catch (e) {}
-        nextSourceRef.current = null;
-      }
+      // Always silence & disconnect any existing source BEFORE async work
+      stopAllSources();
 
-      setState((prev) => ({ ...prev, isLoading: true }));
+      const targetChunk = chunksRef.current[chunkIndex];
+      const clampedOffset = targetChunk
+        ? Math.min(Math.max(0, offsetWithinChunk), targetChunk.audioDuration)
+        : Math.max(0, offsetWithinChunk);
+      const timeBefore = getTimeBeforeChunk(chunkIndex);
+
+      currentChunkIndexRef.current = chunkIndex;
+      chunkStartOffsetRef.current = clampedOffset;
+      playbackStartTimeRef.current = 0;
+      lastEmitTimeRef.current = 0;
+      isPlayingRef.current = true;
+
+      evictDistantBuffers(chunkIndex);
+
+      setState((prev) => ({
+        ...prev,
+        isLoading: true,
+        error: null,
+        currentChunkIndex: chunkIndex,
+        currentTime: clampedOffset,
+        chapterCurrentTime: timeBefore + clampedOffset,
+      }));
 
       // Fetch and decode current chunk
       const buffer = await fetchAndDecodeChunk(chunkIndex);
-      if (!buffer) {
-        setState((prev) => ({ ...prev, isLoading: false, error: 'Failed to load audio' }));
+
+      // Bail out if another play/pause/seek/stop/chapter-change/unmount superseded us
+      if (sessionId !== playbackSessionIdRef.current) {
         return;
       }
 
-      // Schedule playback
-      const scheduled = scheduleChunk(chunkIndex, buffer, offsetWithinChunk);
+      if (!buffer) {
+        isPlayingRef.current = false;
+        setState((prev) => ({
+          ...prev,
+          isPlaying: false,
+          isLoading: false,
+          error: 'Failed to load audio',
+        }));
+        return;
+      }
+
+      // Defense-in-depth: ensure no stray source is active before starting new one
+      stopAllSources();
+
+      const scheduled = scheduleChunk(buffer, clampedOffset);
       if (!scheduled) return;
+
+      // Re-verify session after scheduling
+      if (sessionId !== playbackSessionIdRef.current) {
+        stopSourceNode(scheduled.source);
+        return;
+      }
 
       currentSourceRef.current = scheduled.source;
       playbackStartTimeRef.current = scheduled.startTime;
-      chunkStartOffsetRef.current = offsetWithinChunk;
+      chunkStartOffsetRef.current = scheduled.startOffset;
       currentChunkIndexRef.current = chunkIndex;
       isPlayingRef.current = true;
 
-      // Monitor AudioContext state changes - auto-resume if suspended
+      // Monitor AudioContext state changes - auto-resume if suspended during playback
       if (ctx.onstatechange === null) {
         ctx.onstatechange = () => {
-          if (ctx.state === 'suspended') {
+          if (ctx.state === 'suspended' && isPlayingRef.current) {
             ctx.resume().catch(() => {});
           }
         };
       }
 
-      // Handle chunk end - schedule next chunk
-      scheduled.source.onended = () => {
-        // Use ref to get latest chunks (not stale closure)
-        const currentChunks = chunksRef.current;
+      const attachOnEnded = (source: AudioBufferSourceNode, activeSessionId: number) => {
+        source.onended = () => {
+          // Always disconnect ended node
+          try {
+            source.disconnect();
+          } catch {
+            // Ignore
+          }
 
-        if (!isPlayingRef.current) {
-          return;
-        }
+          // Stale session or paused -> bail out immediately
+          if (activeSessionId !== playbackSessionIdRef.current || !isPlayingRef.current) {
+            return;
+          }
 
-        const nextIndex = currentChunkIndexRef.current + 1;
+          if (currentSourceRef.current === source) {
+            currentSourceRef.current = null;
+          }
 
-        if (nextIndex < currentChunks.length) {
-          // Move to next chunk
-          currentChunkIndexRef.current = nextIndex;
-          chunkStartOffsetRef.current = 0;
-          playbackStartTimeRef.current = ctx.currentTime;
+          const currentChunks = chunksRef.current;
+          const nextIndex = currentChunkIndexRef.current + 1;
 
-          // Play next chunk if we have it buffered
-          const nextBuffer = decodedBuffersRef.current.get(nextIndex);
+          if (nextIndex < currentChunks.length) {
+            currentChunkIndexRef.current = nextIndex;
+            chunkStartOffsetRef.current = 0;
+            lastEmitTimeRef.current = 0;
+            evictDistantBuffers(nextIndex);
 
-          if (nextBuffer) {
-            const nextScheduled = scheduleChunk(nextIndex, nextBuffer, 0, ctx.currentTime);
-            if (nextScheduled) {
-              currentSourceRef.current = nextScheduled.source;
-              nextScheduled.source.onended = scheduled.source.onended;
+            const nextBuffer = decodedBuffersRef.current.get(nextIndex);
+            if (nextBuffer) {
+              const nextScheduled = scheduleChunk(nextBuffer, 0, ctx.currentTime);
+              if (nextScheduled) {
+                if (activeSessionId !== playbackSessionIdRef.current) {
+                  stopSourceNode(nextScheduled.source);
+                  return;
+                }
+                currentSourceRef.current = nextScheduled.source;
+                playbackStartTimeRef.current = nextScheduled.startTime;
+                attachOnEnded(nextScheduled.source, activeSessionId);
+
+                const nextTimeBefore = getTimeBeforeChunk(nextIndex);
+                const nextChapterDuration = currentChunks.reduce((t, c) => t + c.audioDuration, 0);
+
+                setState((prev) => ({
+                  ...prev,
+                  currentChunkIndex: nextIndex,
+                  currentTime: 0,
+                  duration: nextBuffer.duration,
+                  chapterCurrentTime: nextTimeBefore,
+                  chapterDuration: nextChapterDuration,
+                }));
+
+                onChunkChangeRef.current?.(nextIndex);
+                const nextChunk = currentChunks[nextIndex];
+                if (nextChunk) {
+                  onPositionChangeRef.current?.(0, nextChunk.id);
+                }
+
+                preloadChunks(nextIndex + 1, CACHE_WINDOW_AHEAD);
+              }
+            } else {
+              // Not yet buffered — load and start cleanly with a fresh session
+              void playFromChunk(nextIndex, 0);
             }
           } else {
-            // Need to load it - this will cause a gap
-            playFromChunk(nextIndex, 0);
+            // End of available chunks
+            playbackSessionIdRef.current += 1;
+            isPlayingRef.current = false;
+            playbackStartTimeRef.current = 0;
+            setState((prev) => ({ ...prev, isPlaying: false }));
           }
-
-          setState((prev) => ({
-            ...prev,
-            currentChunkIndex: nextIndex,
-            currentTime: 0,
-          }));
-          onChunkChange?.(nextIndex);
-
-          // Notify position change with new chunk ID
-          const nextChunk = currentChunks[nextIndex];
-          if (nextChunk && onPositionChange) {
-            onPositionChange(0, nextChunk.id);
-          }
-
-          // Preload more chunks
-          preloadChunks(nextIndex + 1, 2);
-        } else {
-          // End of available chunks
-          isPlayingRef.current = false;
-          setState((prev) => ({ ...prev, isPlaying: false }));
-        }
+        };
       };
 
+      attachOnEnded(scheduled.source, sessionId);
+
+      const totalDuration = chunksRef.current.reduce((t, c) => t + c.audioDuration, 0);
       setState((prev) => ({
         ...prev,
         isPlaying: true,
         isLoading: false,
         currentChunkIndex: chunkIndex,
-        currentTime: offsetWithinChunk,
+        currentTime: scheduled.startOffset,
         duration: buffer.duration,
-        chapterDuration,
+        chapterCurrentTime: timeBefore + scheduled.startOffset,
+        chapterDuration: totalDuration,
       }));
 
-      onChunkChange?.(chunkIndex);
+      onChunkChangeRef.current?.(chunkIndex);
 
-      // Notify position change with chunk ID for word highlighting
-      const currentChunk = chunks[chunkIndex];
-      if (currentChunk && onPositionChange) {
-        onPositionChange(offsetWithinChunk, currentChunk.id);
+      const currentChunk = chunksRef.current[chunkIndex];
+      if (currentChunk) {
+        onPositionChangeRef.current?.(scheduled.startOffset, currentChunk.id);
       }
 
-      // Preload next chunks
-      preloadChunks(chunkIndex + 1, 2);
+      preloadChunks(chunkIndex + 1, CACHE_WINDOW_AHEAD);
     },
     [
       ensureAudioContext,
+      stopAllSources,
+      getTimeBeforeChunk,
+      evictDistantBuffers,
       fetchAndDecodeChunk,
       scheduleChunk,
-      chunks,
-      chapterDuration,
-      onChunkChange,
-      onPositionChange,
       preloadChunks,
     ]
   );
 
-  // Update time display using requestAnimationFrame
+  // Run requestAnimationFrame ONLY while actively playing, throttling React state & callbacks to ~10Hz
   useEffect(() => {
+    if (!state.isPlaying) {
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
+      }
+      return;
+    }
+
     const updateTime = () => {
-      if (!isPlayingRef.current || !audioContextRef.current) {
-        animationFrameRef.current = requestAnimationFrame(updateTime);
+      if (!isPlayingRef.current) {
+        animationFrameRef.current = null;
         return;
       }
 
-      const ctx = audioContextRef.current;
-      const chunkIndex = currentChunkIndexRef.current;
-      const chunk = chunks[chunkIndex];
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastEmitTimeRef.current >= UI_THROTTLE_MS) {
+        const ctx = audioContextRef.current;
+        const chunkIndex = currentChunkIndexRef.current;
+        const currentChunks = chunksRef.current;
+        const chunk = currentChunks[chunkIndex];
 
-      if (!chunk || playbackStartTimeRef.current === 0) {
+        if (ctx && currentSourceRef.current && chunk && playbackStartTimeRef.current > 0) {
+          const elapsedReal = Math.max(0, ctx.currentTime - playbackStartTimeRef.current);
+          const elapsedAudio = elapsedReal * speedRef.current;
+          const currentTime = Math.min(
+            Math.max(0, chunkStartOffsetRef.current + elapsedAudio),
+            chunk.audioDuration
+          );
+
+          const timeBeforeChunk = getTimeBeforeChunk(chunkIndex);
+          const chapterCurrentTime = timeBeforeChunk + currentTime;
+          const totalDuration = currentChunks.reduce((t, c) => t + c.audioDuration, 0);
+
+          lastEmitTimeRef.current = now;
+
+          setState((prev) => ({
+            ...prev,
+            currentTime,
+            chapterCurrentTime,
+            chapterDuration: totalDuration,
+          }));
+
+          onPositionChangeRef.current?.(currentTime, chunk.id);
+        }
+      }
+
+      if (isPlayingRef.current) {
         animationFrameRef.current = requestAnimationFrame(updateTime);
-        return;
+      } else {
+        animationFrameRef.current = null;
       }
-
-      // Calculate elapsed time - playbackRate handles speed, so we multiply by speed
-      const elapsedReal = ctx.currentTime - playbackStartTimeRef.current;
-      const elapsedAudio = elapsedReal * state.speed;
-
-      // Clamp to valid range for this chunk
-      const currentTime = Math.min(
-        Math.max(0, chunkStartOffsetRef.current + elapsedAudio),
-        chunk.audioDuration
-      );
-
-      const timeBeforeChunk = getTimeBeforeChunk(chunkIndex);
-      const chapterCurrentTime = timeBeforeChunk + currentTime;
-
-      setState((prev) => ({
-        ...prev,
-        currentTime,
-        chapterCurrentTime,
-        chapterDuration,
-      }));
-
-      if (onPositionChange) {
-        onPositionChange(currentTime, chunk.id);
-      }
-
-      animationFrameRef.current = requestAnimationFrame(updateTime);
     };
 
     animationFrameRef.current = requestAnimationFrame(updateTime);
 
     return () => {
-      if (animationFrameRef.current) {
+      if (animationFrameRef.current !== null) {
         cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
       }
     };
-  }, [state.speed, chunks, chapterDuration, getTimeBeforeChunk, onPositionChange]);
+  }, [state.isPlaying, getTimeBeforeChunk]);
 
   // Toggle play/pause
   const togglePlay = useCallback(async () => {
-    if (state.isPlaying) {
-      // Pause
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {}
-        currentSourceRef.current = null;
-      }
+    if (isPlayingRef.current) {
+      // Capture accurate position before stopping
+      const pausedOffset = getCurrentChunkTime();
+      const timeBefore = getTimeBeforeChunk(currentChunkIndexRef.current);
+
+      playbackSessionIdRef.current += 1;
       isPlayingRef.current = false;
-      setState((prev) => ({ ...prev, isPlaying: false }));
+      stopAllSources();
+
+      chunkStartOffsetRef.current = pausedOffset;
+      playbackStartTimeRef.current = 0;
+
+      setState((prev) => ({
+        ...prev,
+        isPlaying: false,
+        isLoading: false,
+        currentTime: pausedOffset,
+        chapterCurrentTime: timeBefore + pausedOffset,
+      }));
     } else {
-      // Resume from current position
-      await playFromChunk(currentChunkIndexRef.current, state.currentTime);
+      await playFromChunk(currentChunkIndexRef.current, chunkStartOffsetRef.current);
     }
-  }, [state.isPlaying, state.currentTime, playFromChunk]);
+  }, [getCurrentChunkTime, getTimeBeforeChunk, stopAllSources, playFromChunk]);
 
   // Seek within current chunk
   const seek = useCallback(
     (time: number) => {
-      if (state.isPlaying) {
-        playFromChunk(currentChunkIndexRef.current, time);
+      const chunk = chunksRef.current[currentChunkIndexRef.current];
+      const clampedTime = chunk ? Math.min(Math.max(0, time), chunk.audioDuration) : Math.max(0, time);
+
+      if (isPlayingRef.current) {
+        void playFromChunk(currentChunkIndexRef.current, clampedTime);
       } else {
-        chunkStartOffsetRef.current = time;
-        setState((prev) => ({ ...prev, currentTime: time }));
+        playbackSessionIdRef.current += 1;
+        stopAllSources();
+        chunkStartOffsetRef.current = clampedTime;
+        const timeBefore = getTimeBeforeChunk(currentChunkIndexRef.current);
+        setState((prev) => ({
+          ...prev,
+          currentTime: clampedTime,
+          chapterCurrentTime: timeBefore + clampedTime,
+        }));
+        if (chunk) {
+          onPositionChangeRef.current?.(clampedTime, chunk.id);
+        }
       }
     },
-    [state.isPlaying, playFromChunk]
+    [playFromChunk, stopAllSources, getTimeBeforeChunk]
   );
 
   // Seek within entire chapter
   const seekChapter = useCallback(
     async (chapterTime: number) => {
+      const currentChunks = chunksRef.current;
+      if (currentChunks.length === 0) return;
+
+      const totalDuration = currentChunks.reduce((t, c) => t + c.audioDuration, 0);
+      const clampedChapterTime = Math.max(0, Math.min(chapterTime, totalDuration));
+
       let accumulatedTime = 0;
-      for (let i = 0; i < chunks.length; i++) {
-        if (accumulatedTime + chunks[i].audioDuration > chapterTime) {
-          const timeWithinChunk = chapterTime - accumulatedTime;
-          if (state.isPlaying) {
-            await playFromChunk(i, timeWithinChunk);
-          } else {
-            currentChunkIndexRef.current = i;
-            chunkStartOffsetRef.current = timeWithinChunk;
-            setState((prev) => ({
-              ...prev,
-              currentChunkIndex: i,
-              currentTime: timeWithinChunk,
-              chapterCurrentTime: chapterTime,
-            }));
-          }
-          return;
+      let targetIndex = currentChunks.length - 1;
+      let timeWithinChunk = currentChunks[targetIndex].audioDuration;
+
+      for (let i = 0; i < currentChunks.length; i++) {
+        if (i === currentChunks.length - 1 || accumulatedTime + currentChunks[i].audioDuration > clampedChapterTime) {
+          targetIndex = i;
+          timeWithinChunk = Math.min(
+            Math.max(0, clampedChapterTime - accumulatedTime),
+            currentChunks[i].audioDuration
+          );
+          break;
         }
-        accumulatedTime += chunks[i].audioDuration;
+        accumulatedTime += currentChunks[i].audioDuration;
+      }
+
+      if (isPlayingRef.current) {
+        await playFromChunk(targetIndex, timeWithinChunk);
+      } else {
+        playbackSessionIdRef.current += 1;
+        stopAllSources();
+        currentChunkIndexRef.current = targetIndex;
+        chunkStartOffsetRef.current = timeWithinChunk;
+        setState((prev) => ({
+          ...prev,
+          currentChunkIndex: targetIndex,
+          currentTime: timeWithinChunk,
+          chapterCurrentTime: clampedChapterTime,
+        }));
+        const targetChunk = currentChunks[targetIndex];
+        if (targetChunk) {
+          onPositionChangeRef.current?.(timeWithinChunk, targetChunk.id);
+        }
       }
     },
-    [chunks, state.isPlaying, playFromChunk]
+    [playFromChunk, stopAllSources]
   );
 
-  // Set playback speed
+  // Set playback speed — rebase audio clock when playing to prevent timestamp jumps
   const setSpeed = useCallback((speed: number) => {
-    setState((prev) => ({ ...prev, speed }));
-    if (currentSourceRef.current) {
+    if (
+      isPlayingRef.current &&
+      audioContextRef.current &&
+      currentSourceRef.current &&
+      playbackStartTimeRef.current > 0
+    ) {
+      const now = audioContextRef.current.currentTime;
+      const elapsedReal = Math.max(0, now - playbackStartTimeRef.current);
+      const currentOffset = chunkStartOffsetRef.current + elapsedReal * speedRef.current;
+
+      chunkStartOffsetRef.current = currentOffset;
+      playbackStartTimeRef.current = now;
+      currentSourceRef.current.playbackRate.value = speed;
+    } else if (currentSourceRef.current) {
       currentSourceRef.current.playbackRate.value = speed;
     }
+
+    speedRef.current = speed;
+    setState((prev) => ({ ...prev, speed }));
   }, []);
 
   // Set volume
   const setVolume = useCallback((volume: number) => {
+    volumeRef.current = volume;
     setState((prev) => ({ ...prev, volume }));
     if (gainNodeRef.current) {
       gainNodeRef.current.gain.value = volume;
@@ -471,49 +683,57 @@ export function useAudioPlayer({
 
   // Navigation
   const nextChunk = useCallback(() => {
-    if (currentChunkIndexRef.current < chunks.length - 1) {
+    if (currentChunkIndexRef.current < chunksRef.current.length - 1) {
       const nextIndex = currentChunkIndexRef.current + 1;
-      if (state.isPlaying) {
-        playFromChunk(nextIndex, 0);
+      if (isPlayingRef.current) {
+        void playFromChunk(nextIndex, 0);
       } else {
+        playbackSessionIdRef.current += 1;
+        stopAllSources();
         currentChunkIndexRef.current = nextIndex;
         chunkStartOffsetRef.current = 0;
+        const timeBefore = getTimeBeforeChunk(nextIndex);
         setState((prev) => ({
           ...prev,
           currentChunkIndex: nextIndex,
           currentTime: 0,
+          chapterCurrentTime: timeBefore,
         }));
       }
     }
-  }, [chunks.length, state.isPlaying, playFromChunk]);
+  }, [playFromChunk, stopAllSources, getTimeBeforeChunk]);
 
   const previousChunk = useCallback(() => {
     if (currentChunkIndexRef.current > 0) {
       const prevIndex = currentChunkIndexRef.current - 1;
-      if (state.isPlaying) {
-        playFromChunk(prevIndex, 0);
+      if (isPlayingRef.current) {
+        void playFromChunk(prevIndex, 0);
       } else {
+        playbackSessionIdRef.current += 1;
+        stopAllSources();
         currentChunkIndexRef.current = prevIndex;
         chunkStartOffsetRef.current = 0;
+        const timeBefore = getTimeBeforeChunk(prevIndex);
         setState((prev) => ({
           ...prev,
           currentChunkIndex: prevIndex,
           currentTime: 0,
+          chapterCurrentTime: timeBefore,
         }));
       }
     }
-  }, [state.isPlaying, playFromChunk]);
+  }, [playFromChunk, stopAllSources, getTimeBeforeChunk]);
 
   const loadChunk = useCallback(
     async (chunkIndex: number, autoPlay: boolean = false) => {
-      if (!chunks[chunkIndex]) {
-        if (onChunkNeeded) {
+      if (!chunksRef.current[chunkIndex]) {
+        if (onChunkNeededRef.current) {
           setState((prev) => ({ ...prev, isLoading: true }));
           pendingChunkRef.current = chunkIndex;
           try {
-            await onChunkNeeded(chunkIndex);
+            await onChunkNeededRef.current(chunkIndex);
             return;
-          } catch (error) {
+          } catch {
             pendingChunkRef.current = null;
             setState((prev) => ({ ...prev, isLoading: false, error: 'Failed to load chunk' }));
             return;
@@ -525,18 +745,23 @@ export function useAudioPlayer({
       if (autoPlay) {
         await playFromChunk(chunkIndex, 0);
       } else {
+        playbackSessionIdRef.current += 1;
+        stopAllSources();
+        isPlayingRef.current = false;
         currentChunkIndexRef.current = chunkIndex;
         chunkStartOffsetRef.current = 0;
+        const timeBefore = getTimeBeforeChunk(chunkIndex);
         setState((prev) => ({
           ...prev,
+          isPlaying: false,
           currentChunkIndex: chunkIndex,
           currentTime: 0,
+          chapterCurrentTime: timeBefore,
         }));
-        // Preload this chunk
-        fetchAndDecodeChunk(chunkIndex);
+        void fetchAndDecodeChunk(chunkIndex);
       }
     },
-    [chunks, onChunkNeeded, playFromChunk, fetchAndDecodeChunk]
+    [playFromChunk, stopAllSources, getTimeBeforeChunk, fetchAndDecodeChunk]
   );
 
   // Handle pending chunk loads
@@ -544,7 +769,7 @@ export function useAudioPlayer({
     const pendingIndex = pendingChunkRef.current;
     if (pendingIndex !== null && chunks[pendingIndex]) {
       pendingChunkRef.current = null;
-      loadChunk(pendingIndex);
+      void loadChunk(pendingIndex);
     }
   }, [chunks, loadChunk]);
 
@@ -553,32 +778,31 @@ export function useAudioPlayer({
   useEffect(() => {
     if (chapterId !== lastChapterIdRef.current) {
       lastChapterIdRef.current = chapterId;
+      chapterEpochRef.current += 1;
+      playbackSessionIdRef.current += 1;
       hasInitializedRef.current = false;
 
-      // Stop current playback
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {}
-        currentSourceRef.current = null;
-      }
+      stopAllSources();
       isPlayingRef.current = false;
       currentChunkIndexRef.current = 0;
       chunkStartOffsetRef.current = 0;
+      playbackStartTimeRef.current = 0;
+      lastEmitTimeRef.current = 0;
 
-      // Clear decoded buffers for old chapter
+      // Clear decoded buffers & in-flight decodes for old chapter
       decodedBuffersRef.current.clear();
-      pendingDecodes.current.clear();
+      inflightDecodesRef.current.clear();
 
       setState((prev) => ({
         ...prev,
         isPlaying: false,
+        isLoading: false,
         currentChunkIndex: 0,
         currentTime: 0,
         chapterCurrentTime: 0,
       }));
     }
-  }, [chapterId]);
+  }, [chapterId, stopAllSources]);
 
   // Initial load - only run once when chunks first become available
   useEffect(() => {
@@ -593,20 +817,24 @@ export function useAudioPlayer({
         }
       }
 
+      const startOffset = initialTime || 0;
+      const timeBefore = getTimeBeforeChunk(chunkIndex);
+
       currentChunkIndexRef.current = chunkIndex;
-      chunkStartOffsetRef.current = initialTime || 0;
+      chunkStartOffsetRef.current = startOffset;
 
       setState((prev) => ({
         ...prev,
         currentChunkIndex: chunkIndex,
-        currentTime: initialTime || 0,
+        currentTime: startOffset,
+        chapterCurrentTime: timeBefore + startOffset,
         chapterDuration,
       }));
 
-      // Preload first few chunks
-      preloadChunks(chunkIndex, 3);
+      // Preload first chunk + lookahead within cache window
+      preloadChunks(chunkIndex, CACHE_WINDOW_AHEAD + 1);
     }
-  }, [chunks, initialChunkId, initialTime, chapterDuration, preloadChunks]);
+  }, [chunks, initialChunkId, initialTime, chapterDuration, getTimeBeforeChunk, preloadChunks]);
 
   // Update chapter duration when new chunks arrive
   useEffect(() => {
@@ -615,27 +843,27 @@ export function useAudioPlayer({
     }
   }, [chunks.length, chapterDuration]);
 
-  // Cleanup
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {}
-        currentSourceRef.current = null;
-      }
+      playbackSessionIdRef.current += 1;
+      chapterEpochRef.current += 1;
+      isPlayingRef.current = false;
+      stopAllSources();
+      decodedBuffersRef.current.clear();
+      inflightDecodesRef.current.clear();
       if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-        audioContextRef.current.close();
+        audioContextRef.current.close().catch(() => {});
         audioContextRef.current = null;
       }
-      if (animationFrameRef.current) {
+      if (animationFrameRef.current !== null) {
         cancelAnimationFrame(animationFrameRef.current);
         animationFrameRef.current = null;
       }
     };
-  }, []);
+  }, [stopAllSources]);
 
-  // Apply volume on mount
+  // Apply volume when AudioContext gain node exists
   useEffect(() => {
     if (gainNodeRef.current) {
       gainNodeRef.current.gain.value = state.volume;
